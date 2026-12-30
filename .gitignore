@@ -30,3 +30,4 @@ venv/
 release/
 __pycache__/
 *.pyc
+hddlist.json

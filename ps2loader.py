@@ -880,6 +880,37 @@ def parse_hdl_toc(text):
     return games, totals
 
 
+HDDLIST_PATH = os.path.join(APP_DIR, "hddlist.json")   # what was on the PS2 drive when last read
+
+
+def hdd_target(cfg):
+    """Which PS2 drive the settings point at (so a remembered list is not shown for another one)."""
+    return cfg.get("hdd_test_image") or ("plugged-in drive" if drive_mode(cfg) else str(cfg["ps2_ip"]))
+
+
+def load_hddlist(cfg):
+    """The remembered list for this PS2 drive: {when, games, totals} or None."""
+    try:
+        with open(HDDLIST_PATH, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if saved["target"] != hdd_target(cfg):
+            return None
+        games = [{"title": str(g["title"]), "id": str(g["id"]), "media": str(g["media"]),
+                  "size": int(g["size"])} for g in saved["games"]]
+        return {"when": float(saved["when"]), "games": games, "totals": saved.get("totals") or None}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_hddlist(cfg, games, totals):
+    data = {"target": hdd_target(cfg), "when": time.time(), "totals": totals,
+            "games": [{k: g[k] for k in ("title", "id", "media", "size")} for g in games]}
+    tmp = HDDLIST_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, HDDLIST_PATH)
+
+
 def hdd_listing_text(games, totals):
     """Aligned plain-text table for the command line."""
     lines = [f"{'Title':<34} {'Game ID':<12} {'Size':>9}", "-" * 57]
@@ -2070,11 +2101,11 @@ def gui():
     plays = ps2more.PlayLog(PLAYS_PATH)
     v_ps1 = tk.StringVar()
     v_status = tk.StringVar(value="Ready")
-    seen = {"ps2": None, "nbd": None, "ip": None, "busy": False}     # what the network check last saw
+    seen = {"ps2": None, "nbd": None, "ip": None, "busy": False, "auto": False}     # what the network check last saw
     lamp = {"now": {}, "widgets": {}}                               # the status lights
     v_server = tk.StringVar(value="Game server: starting...")
     v_ps2 = tk.StringVar(value="Ready - looking for the PS2...")
-    v_hdd = tk.StringVar(value="Not read yet. On the PS2: OPL menu > Start NBD Server, then click the button.")
+    v_hdd = tk.StringVar(value="Not read yet. On the PS2: OPL menu > Start NBD Server - the list then fills by itself.")
     v_queue = tk.StringVar(value="Nothing is being sent. Select games on the first tab and click "
                                  "'Send selected to PS2 HDD...'.")
     hdd_ids = None                    # game IDs on the PS2 drive, once it has been read
@@ -2114,10 +2145,17 @@ def gui():
 
     stamp = lambda t: events.put(("log", time.strftime("%H:%M:%S ") + t))
 
-    def show_hdd(games, totals):
+    def show_hdd(games, totals, when=None):
+        """Fill the PS2 hard drive tab. when=None: just read from the drive; otherwise the
+        time of the remembered list being shown again."""
         nonlocal hdd_ids
         hdd_ids = {g["id"] for g in games}
-        if totals:
+        if when is None:
+            try:
+                save_hddlist(cfg, games, totals)
+            except OSError as e:
+                log(f"(the PS2 drive's list could not be remembered for next time: {e})")
+        if totals and when is None:
             cfg["hdd_last"] = dict(totals)
             save_config(cfg)
             paint_space()
@@ -2130,8 +2168,15 @@ def gui():
         if totals:
             summary += (f"   -   {totals['used'] / 1024:.1f} GB used, "
                         f"{totals['free'] / 1024:.1f} GB free of {totals['total'] / 1024:.0f} GB")
-        v_hdd.set(summary + time.strftime("   (read at %H:%M)"))
-        log(time.strftime("%H:%M:%S ") + summary)
+        if when is None:
+            v_hdd.set(summary + time.strftime("   (read at %H:%M)"))
+            log(time.strftime("%H:%M:%S ") + summary)
+        else:
+            day = ("today" if time.strftime("%Y%m%d") == time.strftime("%Y%m%d", time.localtime(when))
+                   else time.strftime("on %d %b", time.localtime(when)))
+            v_hdd.set(f"{len(games)} game(s)  -  as it was {day} at "
+                      + time.strftime("%H:%M", time.localtime(when))
+                      + ". It updates by itself when the PS2's NBD server is started.")
 
     def folder_signature():
         sig = []
@@ -2200,7 +2245,7 @@ def gui():
             if favs_only and g["id"] not in favs:
                 continue
             shown += 1
-            on_hdd = "" if hdd_ids is None else ("Yes" if g["id"] in hdd_ids else "-")
+            on_hdd = "not read" if hdd_ids is None else ("Yes" if g["id"] in hdd_ids else "-")
             picture = thumb(g["id"]) if show else None
             tags = (("noeng",) if english is False else ()) + \
                    (("badcopy",) if check and check["result"] == "differs" else ())
@@ -2372,6 +2417,9 @@ def gui():
                         redraw()
                         if not send["state"] or busy["what"] != "Send to PS2 HDD":
                             tabs.select(tab_hdd)
+                    elif kind == "hddquiet":            # read by itself: do not change tab
+                        show_hdd(*val)
+                        redraw()
                     elif kind == "queue":
                         queue_set(*val)
                     elif kind == "qstat":
@@ -2433,6 +2481,11 @@ def gui():
                     finally:
                         seen["busy"] = False
                 threading.Thread(target=probe, daemon=True).start()
+            if seen["nbd"] is False:
+                seen["auto"] = False                    # NBD went away: read again when it comes back
+            elif seen["nbd"] and not seen["auto"] and not busy["on"] and not drive_mode(cfg):
+                seen["auto"] = True
+                run_bg(auto_read_hdd, "PS2 hard drive", quiet=True)
             if seen["ip"] not in (None, cfg["ps2_ip"]):
                 seen["ps2"] = seen["nbd"] = seen["ip"] = None      # the address was changed: look again
             lights, sentence = status_lights(
@@ -3025,6 +3078,17 @@ def gui():
         finally:
             if own:
                 session.close()
+
+    def auto_read_hdd():
+        """The PS2's NBD server has just come up: read the game list without being asked."""
+        try:
+            session = HddSession(cfg, read_only=True)
+            try:
+                events.put(("hddquiet", session.listing()))
+            finally:
+                session.close()
+        except HDD_ERRORS as e:
+            stamp(f"(the PS2 hard drive list could not be read automatically: {e})")
 
     def on_send_hdd():
         sync_cfg()
@@ -6094,6 +6158,9 @@ def gui():
 
     root.protocol("WM_DELETE_WINDOW", on_close)
     apply_cover_mode()
+    remembered = load_hddlist(cfg)
+    if remembered:                                      # what was on the PS2 drive last time
+        show_hdd(remembered["games"], remembered["totals"], remembered["when"])
     refresh()
     paint_space()
     if cfg.pop("ask_drive", None):                      # restarted as administrator to use a plugged-in drive
