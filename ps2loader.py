@@ -86,6 +86,8 @@ OLD_FIREWALL_RULE = "PS2OPL-SMB-In"      # from the earlier Windows-share approa
 SECTOR = 2048
 CD_MAX_BYTES = 750 * 1024 * 1024      # anything bigger is DVD media
 NAME_MAX = 32                         # OPL title limit in <ID>.<Title>.iso
+VERSION = "1.0.1"
+
 GAME_ID_RE = re.compile(r"[A-Z]{4}_\d{3}\.\d{2}")
 OLD_FORMAT_RE = re.compile(r"^([A-Z]{4}_\d{3}\.\d{2})\.(.+)\.(?:iso|zso)$", re.I)
 GAME_EXT = (".iso", ".zso")           # .zso = compressed ISO, which recent OPL can play
@@ -918,6 +920,65 @@ def save_hddlist(cfg, games, totals):
     os.replace(tmp, HDDLIST_PATH)
 
 
+PENDING_PATH = os.path.join(APP_DIR, "sending.json")   # games not properly written to a PS2 drive
+
+
+def _pending_records():
+    try:
+        with open(PENDING_PATH, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return [r for r in saved if isinstance(r, dict)] if isinstance(saved, list) else []
+
+
+def _write_pending(records):
+    """Never raises: this is bookkeeping and must not stop a send."""
+    try:
+        if not records:
+            if os.path.exists(PENDING_PATH):
+                os.remove(PENDING_PATH)
+            return
+        tmp = PENDING_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(records, f)
+            f.flush()
+            os.fsync(f.fileno())                        # must survive a power cut
+        os.replace(tmp, PENDING_PATH)
+    except OSError:
+        pass
+
+
+def load_pending(cfg):
+    """Games whose send to this PS2 drive never finished (program closed, power cut, failed
+    copy or failed check): {game id: {id, title (as on the PS2 drive), name, when, why}}."""
+    target, out = hdd_target(cfg), {}
+    for r in _pending_records():
+        try:
+            if r["target"] == target and GAME_ID_RE.fullmatch(r["id"]):
+                out[r["id"]] = {"id": r["id"], "title": str(r["title"]),
+                                "name": str(r.get("name") or r["title"]), "when": float(r["when"]),
+                                "why": str(r.get("why") or "interrupted")}
+        except (KeyError, TypeError, ValueError):
+            pass
+    return out
+
+
+def _without(cfg, game_id):
+    target = hdd_target(cfg)
+    return [r for r in _pending_records() if not (r.get("target") == target and r.get("id") == game_id)]
+
+
+def save_pending(cfg, game, name, why="interrupted"):
+    _write_pending(_without(cfg, game["id"]) + [
+        {"target": hdd_target(cfg), "id": game["id"], "title": game["title"], "name": name,
+         "when": time.time(), "why": why}])
+
+
+def clear_pending(cfg, game_id):
+    _write_pending(_without(cfg, game_id))
+
+
 def hdd_listing_text(games, totals):
     """Aligned plain-text table for the command line."""
     lines = [f"{'Title':<34} {'Game ID':<12} {'Size':>9}", "-" * 57]
@@ -1201,7 +1262,8 @@ def clear_unpacked(cfg):
         pass
 
 
-def send_to_hdd(cfg, games, log, on_progress=None, cancel=None, on_status=None, verify=False):
+def send_to_hdd(cfg, games, log, on_progress=None, cancel=None, on_status=None, verify=False,
+                stop_after=None):
     """Install library games onto the PS2 HDD. Returns the number installed.
 
     on_progress(index, phase, percent, MB/s)   phase is "send" or "check"
@@ -1225,11 +1287,21 @@ def send_to_hdd(cfg, games, log, on_progress=None, cancel=None, on_status=None, 
         have = {g["id"] for g in on_drive}
         log(f"PS2 hard drive reached: {len(have)} game(s) on it"
             + (f", {totals['free'] / 1024:.1f} GB free." if totals else "."))
-        todo = []
+        todo, redo = [], {}
+        pending = load_pending(cfg)                     # sends that never finished
+        for gone in [p for p in pending if p not in have]:
+            clear_pending(cfg, gone)                    # nothing of it reached the drive
+            del pending[gone]
         for i, g in enumerate(games):
             if not GAME_ID_RE.fullmatch(g["id"]):
                 status(i, "Skipped - no game ID")
                 log(f"{g['title']}: skipped, no game ID")
+            elif g["id"] in pending:
+                redo[i] = next((d["title"] for d in on_drive if d["id"] == g["id"]),
+                               pending[g["id"]]["title"])
+                todo.append(i)
+                status(i, "Waiting")
+                log(f"{g['title']}: the copy on the PS2 is incomplete; it will be removed and sent again")
             elif g["id"] in have:
                 status(i, "Already on the PS2")
                 log(f"{g['title']}: already on the PS2 hard drive, skipped")
@@ -1237,7 +1309,8 @@ def send_to_hdd(cfg, games, log, on_progress=None, cancel=None, on_status=None, 
                 todo.append(i)
                 status(i, "Waiting")
 
-        need = sum(hdd_space_needed(send_size(games[i])) for i in todo)
+        # a broken copy is removed first, so its space comes back
+        need = sum(hdd_space_needed(send_size(games[i])) for i in todo if i not in redo)
         if totals and need > totals["free"] << 20:
             for i in todo:
                 status(i, "Not sent - no room")
@@ -1249,11 +1322,24 @@ def send_to_hdd(cfg, games, log, on_progress=None, cancel=None, on_status=None, 
         for n, i in enumerate(todo, 1):
             g = games[i]
             label = f"[{n}/{len(todo)}] {g['title']}"
-            if cancel is not None and cancel.is_set():
+            if (cancel is not None and cancel.is_set()) or (stop_after is not None and stop_after.is_set()):
                 log("Stopped before the next game, as requested.")
                 for j in todo[n - 1:]:
                     status(j, "Cancelled")
                 break
+            if i in redo:
+                status(i, "Removing broken copy")
+                try:
+                    freed, _undo = session.delete(g["id"], redo[i])
+                except HDD_ERRORS as e:
+                    status(i, "FAILED - could not remove broken copy")
+                    for j in todo[n:]:
+                        status(j, "Not sent")
+                    log(f"{label}: the incomplete copy could not be removed ({e}).\n"
+                        "Use 'Check the PS2 drive' on the PS2 hard drive tab. Stopping here.")
+                    break
+                clear_pending(cfg, g["id"])
+                log(f"{label}: the incomplete copy was removed ({fmt_size(freed)} freed)")
             clear_unpacked(cfg)
             if g.get("zso"):
                 status(i, "Unpacking")
@@ -1296,18 +1382,21 @@ def send_to_hdd(cfg, games, log, on_progress=None, cancel=None, on_status=None, 
             log(f"{label}: sending {fmt_size(g['size'])}"
                 + (f" ({fmt_size(left_out)} of it is blank filler and is left out)" if left_out else "")
                 + f", about {fmt_duration(secs)}...")
+            save_pending(cfg, g, games[i]["title"])     # until it is all there, this copy is broken
             status(i, "Sending")
             start = time.time()
             rc, text, left_out = session.install(
                 g, lambda pct, left, speed, i=i: progress(i, "send", pct, speed), skips)
             if rc == 0:
+                clear_pending(cfg, g["id"])
                 note_skips(g["id"], g["size"], skips if left_out else [], g["path"])
             if rc != 0:
                 status(i, "FAILED")
                 for j in todo[n:]:
                     status(j, "Not sent")
                 log(f"{label}: FAILED\n" + text[-400:])
-                log("Stopping here. Nothing else was sent.")
+                log("Stopping here. Nothing else was sent. When you send this game again, "
+                    "anything left of it on the PS2 is removed first.")
                 break
             done += 1
             log(f"{label}: installed in {round((time.time() - start) / 60)} min")
@@ -1330,11 +1419,12 @@ def send_to_hdd(cfg, games, log, on_progress=None, cancel=None, on_status=None, 
                     status(i, "Done - not checked")
                     log(f"{label}: installed; the check was cancelled")
                 else:
+                    save_pending(cfg, g, games[i]["title"], "bad")
                     status(i, "COPY IS BAD")
                     for j in todo[n:]:
                         status(j, "Not sent")
                     log(f"{label}: CHECK FAILED - {msg}.\n"
-                        "Delete this game from the PS2 hard drive tab and send it again. Stopping here.")
+                        "Send it again: the bad copy is removed first. Stopping here.")
                     break
             else:
                 status(i, "Done")
@@ -2074,7 +2164,7 @@ def gui():
     busy = {"on": False, "what": ""}
 
     root = tk.Tk()
-    root.title("PS2 Games Network Loader")
+    root.title(f"PS2 Games Network Loader {VERSION}")
     icon_file = ""
     for base in (getattr(sys, "_MEIPASS", None), APP_DIR):
         icon = os.path.join(base, "ps2loader.ico") if base else ""
@@ -2126,6 +2216,9 @@ def gui():
     v_ps1 = tk.StringVar()
     v_status = tk.StringVar(value="Ready")
     seen = {"ps2": None, "nbd": None, "ip": None, "busy": False, "auto": False}     # what the network check last saw
+    broken = {"games": load_pending(cfg)}               # sends that never finished, by game ID
+    stop_after = threading.Event()                      # finish the game being sent, then stop
+    closing = {"after": False}                          # close the program when the job ends
     lamp = {"now": {}, "widgets": {}}                               # the status lights
     v_server = tk.StringVar(value="Game server: starting...")
     v_ps2 = tk.StringVar(value="Ready - looking for the PS2...")
@@ -2135,7 +2228,8 @@ def gui():
     hdd_ids = None                    # game IDs on the PS2 drive, once it has been read
     seen_notes = set()                # folder notes already shown, so they are not repeated
     scan = {"stable": {}, "rejects": {}, "sig": None, "ticks": 0}
-    send = {"games": [], "start": 0.0, "bytes": 0, "phase_start": 0.0, "verify": False, "state": {}}
+    send = {"games": [], "start": 0.0, "bytes": 0, "phase_start": 0.0, "verify": False, "state": {},
+            "now": None, "live": False}
 
     def sync_cfg():
         cfg["library"] = v_lib.get().strip() or DEFAULTS["library"]
@@ -2174,6 +2268,13 @@ def gui():
         time of the remembered list being shown again."""
         nonlocal hdd_ids
         hdd_ids = {g["id"] for g in games}
+        if when is None and not send["live"]:
+            # the drive has just been read: forget unfinished sends that left nothing on it
+            for gone in [b for b in broken["games"].values() if b["id"] not in hdd_ids]:
+                log(f"Nothing of '{gone['name']}' (the send that did not finish) is on the PS2 hard "
+                    "drive, so there is nothing to clean up. Send it again when you like.")
+                clear_pending(cfg, gone["id"])
+                broken["games"].pop(gone["id"], None)
         if when is None:
             try:
                 save_hddlist(cfg, games, totals)
@@ -2186,7 +2287,10 @@ def gui():
         tree_hdd.delete(*tree_hdd.get_children())
         hdd_rows.clear()
         for g in sorted(games, key=lambda g: g["title"].lower()):
-            row = tree_hdd.insert("", "end", values=(g["title"], g["id"], g["media"], fmt_size(g["size"])))
+            bad_copy = g["id"] in broken["games"]
+            row = tree_hdd.insert("", "end", values=(
+                g["title"], g["id"], g["media"],
+                ("INCOMPLETE - " if bad_copy else "") + fmt_size(g["size"])), tags=("broken",) if bad_copy else ())
             hdd_rows[row] = g
         summary = f"{len(games)} game(s) on the PS2 hard drive"
         if totals:
@@ -2270,6 +2374,8 @@ def gui():
                 continue
             shown += 1
             on_hdd = "not read" if hdd_ids is None else ("Yes" if g["id"] in hdd_ids else "-")
+            if g["id"] in broken["games"]:
+                on_hdd = "INCOMPLETE"
             picture = thumb(g["id"]) if show else None
             tags = (("noeng",) if english is False else ()) + \
                    (("badcopy",) if check and check["result"] == "differs" else ())
@@ -2472,6 +2578,8 @@ def gui():
                         busy["on"] = False
                         bar["value"] = 0
                         refresh()
+                        if closing["after"]:
+                            root.after(1500, force_close)
             except queue.Empty:
                 pass
         finally:
@@ -3163,11 +3271,17 @@ def gui():
                 "'Cancel' stops after the game being sent; a game cannot be\n"
                 "interrupted part-way without leaving a broken entry."):
             return
+        start_send(games, verify)
+
+    def start_send(games, verify):
+        stop_after.clear()
 
         def job():
             last = {"t": 0.0}
+            send["live"] = True
 
             def prog(i, phase, pct, speed):
+                send["now"] = (i, phase, pct)
                 events.put(("qprog", (i, phase, pct, speed)))
                 if time.time() - last["t"] > 120:
                     last["t"] = time.time()
@@ -3179,6 +3293,8 @@ def gui():
 
             def qstat(i, text):
                 told[i] = text
+                if not text.startswith(("Sending", "Checking")):
+                    send["now"] = None                  # between games: nothing is part-written
                 events.put(("qstat", (i, text)))
 
             def give_up(text):
@@ -3213,7 +3329,7 @@ def gui():
                         qstat(i, "Waiting")
                     events.put(("call", lambda: v_queue.set("Contacting the PS2...")))
                 try:
-                    send_to_hdd(cfg, games, stamp, prog, cancel, qstat, verify)
+                    send_to_hdd(cfg, games, stamp, prog, cancel, qstat, verify, stop_after)
                 except HDD_ERRORS:
                     # nothing may be left saying "Waiting" when the job has stopped
                     give_up("Not sent - PS2 not reachable" if not told or
@@ -3221,12 +3337,49 @@ def gui():
                     raise
                 send["finished"] = True
             finally:
+                send["now"] = None
+                broken["games"] = load_pending(cfg)
+                send["live"] = False
                 try:
                     read_hdd()
                 except HDD_ERRORS:
                     pass
                 events.put(("call", after_queue))
-        run_bg(job, "Send to PS2 HDD")
+        return run_bg(job, "Send to PS2 HDD")
+
+    def ask_broken():
+        """At start-up: one or more sends did not finish last time. Offer to put them right."""
+        games = sorted(broken["games"].values(), key=lambda b: b["when"])
+        if not games or busy["on"]:
+            return
+        library = {g["id"]: g for g in list_library(cfg["library"])}
+        here = [library[b["id"]] for b in games if b["id"] in library]
+        gone = [b for b in games if b["id"] not in library]
+        why = lambda b: "failed its check" if b["why"] == "bad" else "did not finish"
+        names = "\n".join(f"    {b['name']}  (the send {why(b)})" for b in games)
+        log(">>> Not properly on the PS2 hard drive since last time:\n" + names + "\n"
+            "Send again to put it right (anything left on the PS2 is removed first).")
+        if gone:
+            messagebox.showwarning(
+                "Unfinished send",
+                "Not properly on the PS2 hard drive since last time:\n\n"
+                + "\n".join(f"    {b['name']}  (the send {why(b)})" for b in gone) +
+                "\n\nNo longer in the games folder on this PC, so it cannot be sent again. "
+                "If it shows on the 'Games on the PS2 hard drive' tab, delete it there.")
+        if not here:
+            return
+        if not messagebox.askyesno(
+                "Unfinished send",
+                "Not properly on the PS2 hard drive since last time:\n\n"
+                + "\n".join(f"    {b['name']}  (the send {why(b)})" for b in games if b["id"] in library) +
+                "\n\nIt will not play as it is.\n\n"
+                "Send again now? (Anything left of it on the PS2 is removed first.)\n\n"
+                "On the PS2: OPL menu > Start NBD Server. If it is not running yet, the program waits for it.\n\n"
+                "(If you say No, it stays marked INCOMPLETE; sending it again later does the same thing.)"):
+            return
+        sync_cfg()
+        set_hdd_mode(cfg)
+        start_send(here, cfg["verify"])
 
     def queue_summary():
         """Result of the last send, one line per game."""
@@ -3246,6 +3399,9 @@ def gui():
             pass
         if tray["obj"] and tray["hidden"]:
             tray["obj"].balloon("PS2 Loader has finished", headline)
+        redraw()                                        # the INCOMPLETE mark may have changed
+        if closing["after"]:
+            return                                      # the program is about to close itself
         if v_after.get() != AFTER_OFF or cancel.is_set():
             return
         v_after.set(AFTER_NOTHING)                      # one time only
@@ -3654,6 +3810,8 @@ def gui():
             session = HddSession(cfg)
             try:
                 freed, undo = session.delete(game["id"], game["title"])
+                clear_pending(cfg, game["id"])
+                broken["games"].pop(game["id"], None)
                 stamp(f"PS2 hard drive: deleted '{game['title']}', {fmt_size(freed)} freed. "
                       f"Undo file: {undo}")
                 read_hdd(session)
@@ -5913,6 +6071,10 @@ def gui():
 
     def paint_tags():
         tree.tag_configure("badcopy", foreground=ps2look.now["warn"])
+        try:
+            tree_hdd.tag_configure("broken", foreground=ps2look.now["bad"])
+        except NameError:                               # called before that table exists
+            pass
         tree.tag_configure("noeng", foreground=ps2look.now["bad"])
 
     def on_dark():
@@ -6127,8 +6289,9 @@ def gui():
                command=on_card_saves).pack(side="left", padx=4)
     ttk.Label(tab_hdd, textvariable=v_hdd).pack(anchor="w", padx=6)
     frame_hdd, tree_hdd = make_table(tab_hdd, (("title", "Title", 400, "w"), ("id", "Game ID", 110, "w"),
-                                               ("media", "Media", 60, "center"), ("size", "Size", 90, "e")),
+                                               ("media", "Media", 60, "center"), ("size", "Size", 170, "e")),
                                      "extended")
+    paint_tags()
     frame_hdd.pack(fill="both", expand=True)
     tree_hdd.bind("<<TreeviewSelect>>", on_pick_hdd)
 
@@ -6214,7 +6377,63 @@ def gui():
     except Exception as e:                              # drag and drop is a convenience only
         log(f"(drag and drop is not available: {e})")
 
+    def force_close():
+        plays.save()
+        if tray["obj"]:
+            tray["obj"].close()
+        unhook()
+        root.destroy()
+
+    def ask_close_sending(now):
+        """Closing while a game is being written to the PS2: 'stay', 'finish' or 'now'."""
+        i, phase, pct = now
+        title = send["games"][i]["title"]
+        win = tk.Toplevel(root)
+        win.title("A game is being sent")
+        win.transient(root)
+        win.resizable(False, False)
+        answer = {"is": "stay"}
+        doing = "sent" if phase == "send" else "checked"
+        ttk.Label(win, text=f"'{title}' is {pct}% {doing}.", style="Title.TLabel").pack(
+            anchor="w", padx=20, pady=(18, 6))
+        ttk.Label(win, wraplength=520, justify="left", text=(
+            "Closing now throws away what has been sent so far: the game will not play and has to be "
+            "sent again from the start. (The program will remember and offer to do that next time.)"
+            if phase == "send" else
+            "The game is on the PS2; closing now only skips the rest of the check.")).pack(
+            anchor="w", padx=20, pady=(0, 14))
+        row = ttk.Frame(win, padding=(20, 0, 20, 18))
+        row.pack(fill="x")
+
+        def pick(what):
+            answer["is"] = what
+            win.destroy()
+        ttk.Button(row, text="Keep sending", command=lambda: pick("stay"), style="Accent.TButton").pack(side="left")
+        ttk.Button(row, text="Finish this game, then close", command=lambda: pick("finish")).pack(
+            side="left", padx=8)
+        ttk.Button(row, text="Close now", command=lambda: pick("now")).pack(side="right")
+        win.controls = {"pick": pick}
+        win.grab_set()
+        root.wait_window(win)
+        return answer["is"]
+
     def on_close():
+        if closing["after"]:
+            closing["after"] = False                    # asked again: stop waiting, ask properly
+        now = send["now"]                               # the sending thread may clear it at any moment
+        if busy["on"] and busy["what"] == "Send to PS2 HDD" and now:
+            choice = ask_close_sending(now)
+            if choice == "stay":
+                return
+            if choice == "finish":
+                stop_after.set()
+                closing["after"] = True
+                v_queue.set("Finishing this game, then the program closes by itself...")
+                log("The program will close by itself when the game being sent is finished. "
+                    "The rest of the queue is not sent.")
+                return
+            force_close()
+            return
         if busy["on"] and not messagebox.askyesno(
                 "Job in progress",
                 f"'{busy['what']}' is still running. Closing now can leave "
@@ -6226,11 +6445,7 @@ def gui():
                 "A PS2 is connected right now. Closing this window stops the game server "
                 "and any game being played will freeze.\n\nClose anyway?"):
             return
-        plays.save()
-        if tray["obj"]:
-            tray["obj"].close()
-        unhook()
-        root.destroy()
+        force_close()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
     apply_cover_mode()
@@ -6239,6 +6454,8 @@ def gui():
         show_hdd(remembered["games"], remembered["totals"], remembered["when"])
     refresh()
     paint_space()
+    if broken["games"]:
+        root.after(1500, ask_broken)
     if cfg.pop("ask_drive", None):                      # restarted as administrator to use a plugged-in drive
         save_config(cfg)
         root.after(800, lambda: (v_hddmode.set(PC_CHOICE), pick_drive()))

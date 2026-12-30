@@ -31,3 +31,4 @@ release/
 __pycache__/
 *.pyc
 hddlist.json
+sending.json
