@@ -1,0 +1,314 @@
+"""Bridge between hdl_dump and a PS2 hard drive served by OPL's NBD server.
+
+hdl_dump knows how to install games on a PS2 HDD, but on Windows it can only
+reach a real disk or its own old UDP "HDL server" protocol. Recent OPL builds
+expose the drive over NBD instead. This bridge pretends to be that old UDP
+server on 127.0.0.1 and forwards every sector read/write to the PS2 over NBD,
+so the proven hdl_dump does all the disk-format work and no driver is needed.
+
+    hdl_dump  --UDP 127.0.0.1:12345-->  bridge  --NBD 10809-->  PS2 (OPL)
+
+Run:  python hdlbridge.py <ps2-ip> [--read-only]
+      python hdlbridge.py --image <file> [--read-only]     (local test image)
+"""
+
+import os
+import socket
+import struct
+import sys
+import time
+
+SECTOR = 512
+BLOCK = 64 * 1024                 # read cache block / write flush size
+CMD_STAT, CMD_READ, CMD_WRITE, CMD_SYNC, CMD_SHUTDOWN = 1, 2, 3, 4, 5
+MAGIC = b"AoE"
+NBD_REQ, NBD_REPLY = 0x25609513, 0x67446698
+NBD_READ, NBD_WRITE, NBD_DISC, NBD_FLUSH = 0, 1, 2, 3
+
+
+class BackendError(Exception):
+    pass
+
+
+class NBDBackend:
+    def __init__(self, host, port=10809, export="hdd0"):
+        self.s = socket.create_connection((host, port), timeout=30)
+        self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if self._rx(8) != b"NBDMAGIC" or self._rx(8) != b"IHAVEOPT":
+            raise BackendError("not an NBD server")
+        hflags = struct.unpack(">H", self._rx(2))[0]
+        self.s.sendall(struct.pack(">I", hflags & 3))
+        name = export.encode()
+        self.s.sendall(b"IHAVEOPT" + struct.pack(">II", 1, len(name)) + name)
+        self.size, self.flags = struct.unpack(">QH", self._rx(10))
+        if not hflags & 2:
+            self._rx(124)
+        self.handle = 0
+
+    def _rx(self, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.s.recv(min(n - len(buf), 1 << 16))
+            if not chunk:
+                raise BackendError("PS2 closed the NBD connection")
+            buf += chunk
+        return bytes(buf)
+
+    def _request(self, kind, offset, length, payload=b""):
+        self.handle += 1
+        self.s.sendall(struct.pack(">IHHQQI", NBD_REQ, 0, kind, self.handle, offset, length) + payload)
+        magic, error, handle = struct.unpack(">IIQ", self._rx(16))
+        if magic != NBD_REPLY or handle != self.handle:
+            raise BackendError("NBD reply out of step")
+        if error:
+            raise BackendError(f"PS2 reported error {error} for {'write' if kind == NBD_WRITE else 'request'}")
+
+    def read(self, offset, length):
+        self._request(NBD_READ, offset, length)
+        return self._rx(length)
+
+    def write(self, offset, data):
+        self._request(NBD_WRITE, offset, len(data), data)
+
+    def flush(self):
+        if self.flags & 4:
+            self._request(NBD_FLUSH, 0, 0)
+
+    def close(self):
+        try:
+            self.s.sendall(struct.pack(">IHHQQI", NBD_REQ, 0, NBD_DISC, 0, 0, 0))
+        except OSError:
+            pass
+        self.s.close()
+
+
+class FileBackend:
+    def __init__(self, path, read_only=False):
+        self.f = open(path, "rb" if read_only else "r+b", buffering=0)
+        self.size = os.path.getsize(path)
+
+    def read(self, offset, length):
+        self.f.seek(offset)
+        return self.f.read(length).ljust(length, b"\0")
+
+    def write(self, offset, data):
+        self.f.seek(offset)
+        self.f.write(data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self.f.close()
+
+
+class Bridge:
+    def __init__(self, backend, read_only=False, on_progress=None, listen=("127.0.0.1", 12345)):
+        self.dev, self.read_only, self.on_progress = backend, read_only, on_progress
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+        self.sock.bind(listen)
+        self.sock.settimeout(0.5)
+        self.cache = {}                        # block number -> bytes (read cache)
+        self.wstart, self.wbuf = None, bytearray()   # pending sequential write
+        self.last_flushed = (None, b"")
+        self.bytes_written = self.bytes_read = self.refused_writes = 0
+        self.stop = False
+        self.error = None                      # the last device error, for a clearer message
+        self.skip = None                     # set by skip_filler() while a game is sent
+
+    # ---- leaving out a game's blank filler ----
+    def skip_filler(self, iso_path, skips):
+        """Until end_skip(): the next writes are a game being installed from iso_path.
+        hdl_dump sends the disc from its first byte to its last, in order, before
+        anything else. Writes that fall wholly inside `skips` (byte ranges of the
+        ISO that are only filler) are not sent to the drive. Every write is compared
+        with the ISO first; the moment one does not match, skipping stops for good."""
+        self.end_skip()
+        self._flush_writes()
+        self.skip = {"file": open(iso_path, "rb"), "map": list(skips), "pos": 0,
+                     "end": os.path.getsize(iso_path), "last": None, "dropped": False,
+                     "skipped": 0, "in_step": True}
+
+    def end_skip(self):
+        """Stop skipping. Returns (bytes left out, True if the stream matched the ISO throughout)."""
+        sk, self.skip = self.skip, None
+        if not sk:
+            return 0, True
+        sk["file"].close()
+        return sk["skipped"], sk["in_step"] and sk["pos"] >= sk["end"]
+
+    def _is_filler(self, sector, data):
+        sk = self.skip
+        if not sk or not sk["in_step"]:
+            return False
+        if sector == sk["last"]:               # the same packet sent again
+            return sk["dropped"]
+        if sk["pos"] >= sk["end"]:             # the disc is done; headers follow
+            return False
+        sk["file"].seek(sk["pos"])
+        if sk["file"].read(len(data)).ljust(len(data), b"\0") != data:
+            sk["in_step"] = False
+            return False
+        start = sk["pos"]
+        sk["pos"] += len(data)
+        sk["last"] = sector
+        lo, hi, m = 0, len(sk["map"]), sk["map"]
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if m[mid][1] <= start:
+                lo = mid + 1
+            else:
+                hi = mid
+        sk["dropped"] = lo < len(m) and m[lo][0] <= start and start + len(data) <= m[lo][1]
+        if sk["dropped"]:
+            sk["skipped"] += len(data)
+        return sk["dropped"]
+
+    # ---- device access with cache / write coalescing ----
+    def _flush_writes(self):
+        if self.wstart is None:
+            return
+        data = bytes(self.wbuf)
+        self.dev.write(self.wstart * SECTOR, data)
+        first, last = (self.wstart * SECTOR) // BLOCK, (self.wstart * SECTOR + len(data) - 1) // BLOCK
+        for b in range(first, last + 1):
+            self.cache.pop(b, None)
+        self.bytes_written += len(data)
+        self.last_flushed = (self.wstart, data)
+        self.wstart, self.wbuf = None, bytearray()
+        if self.on_progress:
+            self.on_progress(self)
+
+    def _read(self, sector, count):
+        self._flush_writes()                   # reads always see completed writes
+        offset, length = sector * SECTOR, count * SECTOR
+        out = bytearray()
+        while length:
+            b = offset // BLOCK
+            block = self.cache.get(b)
+            if block is None:
+                want = min(BLOCK, self.dev.size - b * BLOCK)
+                block = self.dev.read(b * BLOCK, want)
+                self.bytes_read += want
+                if len(self.cache) >= 128:
+                    self.cache.pop(next(iter(self.cache)))
+                self.cache[b] = block
+            start = offset - b * BLOCK
+            piece = block[start:start + length]
+            if not piece:
+                raise BackendError("read past the end of the drive")
+            out += piece
+            offset += len(piece)
+            length -= len(piece)
+        return bytes(out)
+
+    def _already_written(self, sector, data):
+        """True for a retransmitted write whose data we already hold."""
+        for start, buf in ((self.wstart, self.wbuf), self.last_flushed):
+            if start is not None and start <= sector:
+                rel = (sector - start) * SECTOR
+                if rel + len(data) <= len(buf) and buf[rel:rel + len(data)] == data:
+                    return True
+        return False
+
+    def _write(self, sector, data):
+        if self._is_filler(sector, data):
+            return
+        if self._already_written(sector, data):
+            return
+        if self.wstart is not None and sector == self.wstart + len(self.wbuf) // SECTOR:
+            self.wbuf += data
+        else:
+            self._flush_writes()
+            self.wstart, self.wbuf = sector, bytearray(data)
+        if len(self.wbuf) >= BLOCK:
+            self._flush_writes()
+
+    # ---- UDP protocol ----
+    def serve(self):
+        try:
+            while not self.stop:
+                try:
+                    pkt, addr = self.sock.recvfrom(2048)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if len(pkt) < 14 or pkt[:3] != MAGIC:
+                    continue
+                seq, start, _res, cmd, count = pkt[3], *struct.unpack(">II", pkt[4:12]), pkt[12], pkt[13]
+                head = lambda result: MAGIC + bytes([seq]) + struct.pack(">II", start, result) + bytes([cmd, count])
+                try:
+                    if cmd == CMD_STAT:
+                        reply = head(min(self.dev.size // SECTOR, 0xFFFFFFFF))
+                    elif cmd == CMD_READ:
+                        reply = head(0) + self._read(start, count)
+                    elif cmd == CMD_WRITE:
+                        data = pkt[14:14 + count * SECTOR]
+                        if self.read_only or len(data) != count * SECTOR:
+                            self.refused_writes += 1
+                            reply = head(1)
+                        else:
+                            self._write(start, data)
+                            reply = head(0)
+                    elif cmd == CMD_SYNC:
+                        self._flush_writes()
+                        self.dev.flush()
+                        reply = head(0)
+                    else:                               # never power the console off
+                        reply = head(0)
+                except (BackendError, OSError) as e:    # OSError: connection lost, drive unplugged
+                    self.error = str(e) or type(e).__name__
+                    try:
+                        print(f"bridge: {self.error}", flush=True)
+                    except (OSError, AttributeError, ValueError):   # no console in the windowed program
+                        pass
+                    reply = head(1)
+                try:
+                    self.sock.sendto(reply, addr)
+                except OSError:
+                    break
+            try:
+                self._flush_writes()
+            except (BackendError, OSError) as e:
+                self.error = str(e) or type(e).__name__
+        finally:
+            self.sock.close()
+
+
+def main(argv):
+    read_only = "--read-only" in argv
+    args = [a for a in argv if not a.startswith("--") or a == "--image"]
+    if args and args[0] == "--image":
+        dev = FileBackend(args[1], read_only)
+        what = args[1]
+    elif args:
+        dev = NBDBackend(args[0])
+        what = f"PS2 at {args[0]} (NBD flags 0x{dev.flags:x})"
+    else:
+        print(__doc__)
+        return 2
+    last = [time.time()]
+
+    def progress(b):
+        if time.time() - last[0] > 5:
+            last[0] = time.time()
+            print(f"bridge: written {b.bytes_written / 2**20:.1f} MB, read {b.bytes_read / 2**20:.1f} MB", flush=True)
+
+    bridge = Bridge(dev, read_only, progress)
+    print(f"bridge: {what}, {dev.size / 2**30:.1f} GiB, {'READ-ONLY' if read_only else 'read/write'}; "
+          "hdl_dump target is 127.0.0.1", flush=True)
+    try:
+        bridge.serve()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        print(f"bridge: stopped; written {bridge.bytes_written} bytes, refused writes {bridge.refused_writes}",
+              flush=True)
+        dev.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,32 @@
+# --- private: your own settings, password, paths and history. Never upload. ---
+ps2loader.json
+playhistory.json
+gamenotes.json
+copychecks.json
+hddskips.json
+lastsend.txt
+undo/
+saves/
+backups/
+
+# --- downloaded when needed; not ours to re-host ---
+discs.json
+gamenames.json
+gameinfo.json
+themes.json
+themecache/
+cheatcache/
+compatcache/
+emulator/
+OPL-*/
+_sending/
+
+# --- build output (the exe goes on the Releases page, not in the code) ---
+PS2Loader.exe
+build/
+dist/
+work/
+venv/
+release/
+__pycache__/
+*.pyc
