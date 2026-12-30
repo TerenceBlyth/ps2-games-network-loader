@@ -382,6 +382,7 @@ class OplPartition:
         script = "\n".join([f"device {self.IMAGE}", f"mount {self.partition}"] + commands
                            + ["umount", "exit", ""])
         r = subprocess.run([os.path.join(self.work, "pfsshell.exe")], input=script, cwd=self.work,
+                           env=dict(os.environ, __COMPAT_LAYER="RunAsInvoker"),
                            capture_output=True, text=True, timeout=300,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return r.stdout + r.stderr

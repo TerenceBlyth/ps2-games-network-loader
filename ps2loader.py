@@ -937,6 +937,17 @@ def hdd_space_needed(size):
     return math.ceil((size + (32 << 20)) / step) * step
 
 
+ADMIN_TIP = ("Windows wants administrator rights for this. Close the program, then right-click "
+             "PS2Loader.exe and choose 'Run as administrator'.")
+
+
+def admin_hint(text):
+    """Add what to do when Windows refused something for lack of administrator rights."""
+    if "WinError 740" in text or "requires elevation" in text:
+        return text + "\n\n" + ADMIN_TIP
+    return text
+
+
 def find_hdl_dump():
     return ps2hdd.find_tool("hdl_dump.exe")
 
@@ -944,9 +955,15 @@ def find_hdl_dump():
 def run_hdl(args, on_progress=None, cancel=None):
     """Run hdl_dump; returns (exit code, output text). Progress lines end in \\r.
     cancel: an Event that, once set, stops the tool (only pass it for read-only work)."""
-    proc = subprocess.Popen([find_hdl_dump()] + args, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, cwd=tempfile.gettempdir(),
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    # RunAsInvoker: Windows wrongly takes hdl_dump.exe for an installer and would demand
+    # administrator rights to start it (error 740). It needs none - it only talks to this program.
+    try:
+        proc = subprocess.Popen([find_hdl_dump()] + args, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, cwd=tempfile.gettempdir(),
+                                env=dict(os.environ, __COMPAT_LAYER="RunAsInvoker"),
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as e:
+        raise IsoError(admin_hint(f"the helper tool hdl_dump.exe could not be started ({e})")) from e
     kept, pending = [], b""
     while True:
         chunk = proc.stdout.read(256)
@@ -2355,10 +2372,12 @@ def gui():
             try:
                 fn()
             except HDD_ERRORS as e:
-                events.put(("log", time.strftime("%H:%M:%S ") + f"{what}: {e}"))
-                events.put(("alert", (what, str(e))))
+                events.put(("log", time.strftime("%H:%M:%S ") + f"{what}: {admin_hint(str(e))}"))
+                events.put(("alert", (what, admin_hint(str(e)))))
             except Exception as e:                      # surface, never swallow
-                events.put(("log", f"ERROR in {what}: {e!r}"))
+                events.put(("log", admin_hint(f"ERROR in {what}: {e!r}")))
+                if "740" in repr(e) or "requires elevation" in repr(e):
+                    events.put(("alert", (what, admin_hint(str(e)))))
             events.put(("done", None))
         threading.Thread(target=work, daemon=True).start()
         return True
