@@ -39,7 +39,7 @@ import time
 import urllib.error
 import urllib.request
 
-APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+from ps2paths import APP_DIR
 CACHE_DIR = os.path.join(APP_DIR, "compatcache")
 
 LIST_NAME = "OPL compatibility list"

@@ -69,6 +69,7 @@ import ps2info
 import ps2look
 import ps2mc
 import ps2oplupd
+import ps2paths
 import ps2more
 import ps2ps1
 import ps2rip
@@ -77,7 +78,7 @@ import ps2tools
 import ps2usb
 import smb1server
 
-APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+from ps2paths import APP_DIR
 CONFIG_PATH = os.path.join(APP_DIR, "ps2loader.json")
 OPL_DIRS = ("CD", "DVD", "ART", "CFG", "CHT", "VMC", "THM", "LNG", "APPS")
 FIREWALL_RULE = "PS2Loader-Server-In"
@@ -6114,12 +6115,54 @@ def gui():
                       f"is empty for now: {e})")
         threading.Thread(target=fetch_lists, daemon=True).start()
     start_server()
+    if ps2paths.MOVED:
+        log(f"Note: Windows will not let this program save files in its own folder, so its settings "
+            f"are kept in {APP_DIR} instead. To avoid that, move PS2Loader.exe to a folder of its own, "
+            "for example C:\\PS2Loader.")
     pump()
     tick()
     root.mainloop()
     return 0
 
 
+def crash_report(error):
+    """The program could not start: save what happened and tell the user where."""
+    import traceback
+    text = ("PS2 Games Network Loader could not start.\n\n"
+            + "".join(traceback.format_exception(type(error), error, error.__traceback__))
+            + f"\nWindows {sys.getwindowsversion().major}.{sys.getwindowsversion().build}, "
+              f"Python {sys.version.split()[0]}\n")
+    home = os.path.expanduser("~")                            # keep the user's name out of it
+    for private in (home, home.replace("\\", "\\\\"), home.replace("\\", "/"), os.path.basename(home)):
+        if len(private) > 2:
+            text = text.replace(private, "~")
+    saved = ""
+    for folder in (APP_DIR, tempfile.gettempdir()):
+        try:
+            path = os.path.join(folder, "PS2Loader-crash.txt")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            saved = path
+            break
+        except OSError:
+            continue
+    try:
+        ctypes.windll.user32.MessageBoxW(
+            None, "PS2 Games Network Loader could not start.\n\n"
+            f"{type(error).__name__}: {error}\n\n"
+            + (f"The details were saved in:\n{saved}\n\n" if saved else "")
+            + "Please report this at the project's GitHub page (Issues) and attach that file.",
+            "PS2 Games Network Loader", 0x10)
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     use_cli = len(sys.argv) > 1 and sys.stdout is not None
-    sys.exit(cli(sys.argv[1:]) if use_cli else gui())
+    if use_cli:
+        sys.exit(cli(sys.argv[1:]))
+    try:
+        sys.exit(gui())
+    except Exception as error:
+        crash_report(error)
+        sys.exit(1)

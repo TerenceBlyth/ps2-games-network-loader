@@ -30,7 +30,7 @@ import sys
 import urllib.error
 import urllib.request
 
-APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+from ps2paths import APP_DIR
 CACHE_DIR = os.path.join(APP_DIR, "cheatcache")
 
 DB_URL = "https://raw.githubusercontent.com/root670/CheatDevicePS2/master/CheatDatabase.txt"

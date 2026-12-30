@@ -39,6 +39,19 @@ there is nothing to change in Windows.
 
 Leave the program open while you play. The **Setup guide** button walks through the same steps.
 
+## If it will not start
+
+If the window flashes and disappears, or nothing happens at all:
+
+- **Antivirus or Smart App Control.** The exe is not signed, so security software may stop it
+  without saying much. Look in Windows Security > Protection history, or in your antivirus's
+  quarantine list. On Windows 11, Smart App Control (Windows Security > App & browser control)
+  blocks unsigned programs outright when it is switched on.
+- **Put it in a folder of its own**, such as `C:\PS2Loader`, rather than running it from inside
+  a zip file or a network drive.
+- **If a message says it could not start**, it saves a file called `PS2Loader-crash.txt`.
+  Please open an Issue and attach that file.
+
 ## What has been tested
 
 Honest status, so you know what to expect:

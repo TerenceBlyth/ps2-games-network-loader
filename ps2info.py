@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+from ps2paths import APP_DIR
 AGENT = {"User-Agent": "PS2Loader"}
 
 DISCS_URL = ("https://raw.githubusercontent.com/libretro/libretro-database/master/"

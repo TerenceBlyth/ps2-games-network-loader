@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+from ps2paths import APP_DIR
 AGENT = {"User-Agent": "PS2Loader"}
 IMAGE_EXT = (".png", ".jpg", ".jpeg")
 

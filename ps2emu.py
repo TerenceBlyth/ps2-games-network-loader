@@ -12,7 +12,7 @@ import sys
 import urllib.error
 import urllib.request
 
-APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+from ps2paths import APP_DIR
 EMU_DIR = os.path.join(APP_DIR, "emulator")             # the copy kept just for this program
 RELEASE_API = "https://api.github.com/repos/PCSX2/pcsx2/releases/latest"
 RELEASE_PAGE = "https://github.com/PCSX2/pcsx2/releases/latest"
