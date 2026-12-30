@@ -880,6 +880,13 @@ def parse_hdl_toc(text):
     return games, totals
 
 
+def nbd_ready(cfg):
+    """Can the PS2's hard drive be reached right now? (Over the network: is OPL's NBD server up.)"""
+    if drive_mode(cfg) or cfg.get("hdd_test_image"):
+        return True
+    return ps2tools.port_open(cfg["ps2_ip"], 10809, 2.0)
+
+
 HDDLIST_PATH = os.path.join(APP_DIR, "hddlist.json")   # what was on the PS2 drive when last read
 
 
@@ -2365,6 +2372,9 @@ def gui():
         v_queue.set("Contacting the PS2...")
         tabs.select(tab_q)
 
+    WAIT_PS2 = "Waiting for the PS2"
+    WAIT_PS2_SECS = 30 * 60
+
     def queue_status(i, text):
         send["state"][i] = text
         if tree_q.exists(str(i)):
@@ -2372,7 +2382,7 @@ def gui():
             tree_q.see(str(i))
         if text.startswith(("Done", "COPY", "FAILED", "Cancelled", "Not ", "Already", "Skipped")):
             waiting = [s for s in send["state"].values()
-                       if s in ("Waiting", "Sending", "Checking", "Copying")]
+                       if s in ("Waiting", WAIT_PS2, "Sending", "Checking", "Copying")]
             if not waiting and len(send["state"]) == len(send["games"]):
                 done = sum(1 for s in send["state"].values() if s.startswith("Done"))
                 v_queue.set(f"Finished: {done} game(s) done in "
@@ -3107,9 +3117,15 @@ def gui():
                 "They will probably not fit. Try anyway?", icon="warning", default="no"):
             return
         set_hdd_mode(cfg)
+        over_network = not drive_mode(cfg) and not cfg.get("hdd_test_image")
         if drive_mode(cfg):
             how = (".\n\nThe games go straight onto the PS2 drive plugged into this PC "
                    f"(disk {cfg['hdd_drive']}).\n\n")
+        elif over_network and not seen["nbd"]:
+            how = (" (the PS2's network is slow).\n\n"
+                   "THE PS2 IS NOT READY YET: its hard drive light above is grey.\n"
+                   "On the PS2: OPL menu > Start NBD Server, and wait for 'NBD Server running'.\n"
+                   "You can click Yes now - the send waits and starts by itself when the PS2 is ready.\n\n")
         else:
             how = (" (the PS2's network is slow"
                    + ("; blank filler in a game is left out to save time" if cfg.get("skip_filler", True) else "")
@@ -3140,9 +3156,50 @@ def gui():
                           f"{pct}%  {speed:.2f} MB/s")
             events.put(("queue", (games, verify)))
             send["finished"] = False
+            told = {}                                   # the last status given to each game
+
+            def qstat(i, text):
+                told[i] = text
+                events.put(("qstat", (i, text)))
+
+            def give_up(text):
+                for i in range(len(games)):
+                    if told.get(i, "Waiting") in ("Waiting", WAIT_PS2):
+                        qstat(i, text)
             try:
-                send_to_hdd(cfg, games, stamp, prog, cancel,
-                            lambda i, text: events.put(("qstat", (i, text))), verify)
+                if not nbd_ready(cfg):
+                    # the NBD server is not running: wait for it instead of failing
+                    for i in range(len(games)):
+                        qstat(i, WAIT_PS2)
+                    events.put(("call", lambda: v_queue.set(
+                        "Waiting for the PS2. On the PS2: OPL menu > Start NBD Server. "
+                        "The send starts by itself. (Cancel to give up.)")))
+                    stamp("The PS2's NBD server is not running yet. On the PS2: OPL menu > Start NBD Server "
+                          "and wait for 'NBD Server running'. The send will start by itself "
+                          f"(it waits up to {WAIT_PS2_SECS // 60} minutes; click Cancel to give up).")
+                    began = time.time()
+                    while not nbd_ready(cfg):
+                        if cancel.wait(3):
+                            give_up("Cancelled")
+                            stamp("Stopped waiting for the PS2, as requested. Nothing was sent.")
+                            return
+                        if time.time() - began > WAIT_PS2_SECS:
+                            give_up("Not sent - PS2 not reachable")
+                            stamp(f"The PS2's NBD server did not start within {WAIT_PS2_SECS // 60} "
+                                  "minutes, so nothing was sent. Start it and click Send again.")
+                            return
+                    stamp("The PS2 is ready - starting the send.")
+                    time.sleep(2)                       # let the PS2 finish starting its server
+                    for i in range(len(games)):
+                        qstat(i, "Waiting")
+                    events.put(("call", lambda: v_queue.set("Contacting the PS2...")))
+                try:
+                    send_to_hdd(cfg, games, stamp, prog, cancel, qstat, verify)
+                except HDD_ERRORS:
+                    # nothing may be left saying "Waiting" when the job has stopped
+                    give_up("Not sent - PS2 not reachable" if not told or
+                            all(t in ("Waiting", WAIT_PS2) for t in told.values()) else "Not sent")
+                    raise
                 send["finished"] = True
             finally:
                 try:
