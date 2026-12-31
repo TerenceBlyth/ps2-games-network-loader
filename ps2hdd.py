@@ -416,7 +416,8 @@ class OplPartition:
             existing = self.listdir(folder)
             if existing is None:
                 raise HddError(f"could not make the folder {folder} on the working copy")
-        commands.append(f"cd {folder}")
+        if folder:                                      # "" is the top folder
+            commands.append(f"cd {folder}")
         for name, src in files.items():
             if " " in name:
                 raise HddError(f"file name with a space cannot be sent: {name}")
@@ -437,7 +438,7 @@ class OplPartition:
         target = os.path.join(self.work, name)
         if os.path.exists(target):
             os.remove(target)
-        self._shell([f"cd {folder}", f"get {name}"])
+        self._shell(([f"cd {folder}"] if folder else []) + [f"get {name}"])
         try:
             with open(target, "rb") as f:
                 return f.read()

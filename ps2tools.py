@@ -5,6 +5,7 @@
   * shut the PC down when a long job has finished
   * an icon by the clock (tray) while the window is hidden
 """
+import hdlbridge
 import ctypes
 import os
 import shutil
@@ -222,7 +223,7 @@ def diagnose(cfg, local_ip, server_running, sessions, game_count, tools, firewal
         add("warn", f"This PC ({local_ip}) and the PS2 ({ps2}) look like different networks",
             "Check the PS2 IP box at the top matches what OPL shows in Network Settings.")
     alive = ping(ps2)
-    nbd = port_open(ps2, NBD_PORT)
+    nbd = hdlbridge.nbd_port_open(ps2, NBD_PORT)       # kept apart from other connections to it
     if sessions:
         add("good", "The PS2 is connected to the game server right now")
     elif alive or nbd:
@@ -515,7 +516,7 @@ def find_ps2(local_ip, on_progress=None, cancel=None):
         if ip == local_ip or mac in ("FF-FF-FF-FF-FF-FF", "") and ip not in alive:
             continue
         sony = mac[:8] in SONY_OUI
-        link = port_open(ip, NBD_PORT, 0.4) if (sony or len(alive) <= 40) else False
+        link = hdlbridge.nbd_port_open(ip, NBD_PORT, 0.4) if (sony or len(alive) <= 40) else False
         if sony or link:
             found.append({"ip": ip, "mac": mac, "sony": sony, "hdd_link": link})
     if on_progress:

@@ -12,11 +12,14 @@ Run:  python hdlbridge.py <ps2-ip> [--read-only]
       python hdlbridge.py --image <file> [--read-only]     (local test image)
 """
 
+import atexit
 import os
 import socket
 import struct
 import sys
+import threading
 import time
+import weakref
 
 SECTOR = 512
 BLOCK = 64 * 1024                 # read cache block / write flush size
@@ -30,31 +33,139 @@ class BackendError(Exception):
     pass
 
 
+# --------------------------------------------------------------------------
+# Talking to OPL's NBD server (lwNBD) without upsetting it
+#
+# The server runs in one small thread on the PS2 and takes one connection at a time. It
+# stops answering - until it is started again on the PS2 - when connections are not ended
+# tidily or follow each other too closely. So, everywhere in this program:
+#   * one connection at a time, and NBD_GAP seconds between one ending and the next
+#     starting (the gate below);
+#   * a connection is always ended the NBD way: "disconnect" in the transfer phase,
+#     "abort" during the handshake;
+#   * the socket is then closed without a reset: we stop sending, take whatever the PS2
+#     still has to say, and only then close. (Closing a socket that holds unread data -
+#     such as the server's greeting - makes Windows send a reset instead of a goodbye.)
+#   * only whole 512-byte sectors are asked for: the server divides offset and length
+#     by 512 and sends back fewer bytes than asked for otherwise, and both ends then
+#     wait for each other for ever.
+# --------------------------------------------------------------------------
+NBD_GAP = 5.0                           # seconds between one connection ending and the next starting
+NBD_OPT_EXPORT_NAME, NBD_OPT_ABORT = 1, 2
+_gate = {"ended": 0.0, "lock": threading.Lock()}
+_open = weakref.WeakSet()               # every NBDBackend that is connected right now
+
+
+def _wait_gap():
+    """Before connecting; call with the gate lock held."""
+    left = NBD_GAP - (time.time() - _gate["ended"])
+    if 0 < left <= NBD_GAP:
+        time.sleep(left)
+
+
+def _ended():
+    _gate["ended"] = time.time()
+
+
+def _recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(min(n - len(buf), 1 << 16))
+        if not chunk:
+            raise BackendError("PS2 closed the NBD connection")
+        buf += chunk
+    return bytes(buf)
+
+
+def _goodbye(sock):
+    """Close a socket with a goodbye, never a reset."""
+    try:
+        sock.shutdown(socket.SHUT_WR)                   # we have nothing more to send
+        sock.settimeout(1.0)
+        for _ in range(64):                             # take what the PS2 still has, until it closes too
+            if not sock.recv(4096):
+                break
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def nbd_port_open(host, port=10809, timeout=2.0):
+    """Is the PS2's NBD server accepting connections? A complete, polite visit: connect,
+    hear its greeting, say "abort" (the NBD way to leave during the handshake), close."""
+    with _gate["lock"]:
+        _wait_gap()
+        try:
+            sock = socket.create_connection((host, int(port)), timeout=timeout)
+        except OSError:
+            return False                                # nothing was connected, so no gap is needed
+        try:
+            sock.settimeout(max(timeout, 2.0))
+            greeting = _recv_exact(sock, 18)
+            if greeting[:16] == b"NBDMAGICIHAVEOPT":
+                hflags = struct.unpack(">H", greeting[16:])[0]
+                sock.sendall(struct.pack(">I", hflags & 3)
+                             + b"IHAVEOPT" + struct.pack(">II", NBD_OPT_ABORT, 0))
+                _recv_exact(sock, 20)                   # its acknowledgement
+        except (OSError, BackendError):
+            pass                                        # it answered the door; that is all we asked
+        finally:
+            _goodbye(sock)
+            _ended()
+        return True
+
+
+def close_all():
+    """End every open connection to the PS2 properly (the program is closing)."""
+    for dev in list(_open):
+        try:
+            dev.close()
+        except Exception:                               # closing must never stop the program closing
+            pass
+
+
+atexit.register(close_all)
+
+
 class NBDBackend:
     def __init__(self, host, port=10809, export="hdd0"):
-        self.s = socket.create_connection((host, port), timeout=30)
-        self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        if self._rx(8) != b"NBDMAGIC" or self._rx(8) != b"IHAVEOPT":
-            raise BackendError("not an NBD server")
-        hflags = struct.unpack(">H", self._rx(2))[0]
-        self.s.sendall(struct.pack(">I", hflags & 3))
-        name = export.encode()
-        self.s.sendall(b"IHAVEOPT" + struct.pack(">II", 1, len(name)) + name)
-        self.size, self.flags = struct.unpack(">QH", self._rx(10))
-        if not hflags & 2:
-            self._rx(124)
+        self.lock = threading.Lock()                    # one request at a time, and no close in the middle of one
+        self.closed = False
+        self.whole_sectors = export.startswith("hdd")
         self.handle = 0
+        with _gate["lock"]:
+            _wait_gap()
+            self.s = socket.create_connection((host, port), timeout=30)   # failing here: nothing to tidy up
+            try:
+                self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if self._rx(8) != b"NBDMAGIC" or self._rx(8) != b"IHAVEOPT":
+                    raise BackendError("not an NBD server")
+                hflags = struct.unpack(">H", self._rx(2))[0]
+                self.s.sendall(struct.pack(">I", hflags & 3))
+                name = export.encode()
+                self.s.sendall(b"IHAVEOPT" + struct.pack(">II", NBD_OPT_EXPORT_NAME, len(name)) + name)
+                self.size, self.flags = struct.unpack(">QH", self._rx(10))
+                if not hflags & 2:
+                    self._rx(124)
+            except BaseException:                       # the handshake failed: still leave tidily
+                self.closed = True
+                _goodbye(self.s)
+                _ended()
+                raise
+        _open.add(self)
 
     def _rx(self, n):
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = self.s.recv(min(n - len(buf), 1 << 16))
-            if not chunk:
-                raise BackendError("PS2 closed the NBD connection")
-            buf += chunk
-        return bytes(buf)
+        return _recv_exact(self.s, n)
 
     def _request(self, kind, offset, length, payload=b""):
+        if self.closed:
+            raise BackendError("the connection to the PS2 has been closed")
+        if self.whole_sectors and kind in (NBD_READ, NBD_WRITE) and (offset % SECTOR or length % SECTOR):
+            raise BackendError("the PS2 drive can only be read and written in whole 512-byte sectors "
+                               f"(asked for {length} bytes at {offset})")
         self.handle += 1
         self.s.sendall(struct.pack(">IHHQQI", NBD_REQ, 0, kind, self.handle, offset, length) + payload)
         magic, error, handle = struct.unpack(">IIQ", self._rx(16))
@@ -64,22 +175,38 @@ class NBDBackend:
             raise BackendError(f"PS2 reported error {error} for {'write' if kind == NBD_WRITE else 'request'}")
 
     def read(self, offset, length):
-        self._request(NBD_READ, offset, length)
-        return self._rx(length)
+        with self.lock:
+            self._request(NBD_READ, offset, length)
+            return self._rx(length)
 
     def write(self, offset, data):
-        self._request(NBD_WRITE, offset, len(data), data)
+        with self.lock:
+            self._request(NBD_WRITE, offset, len(data), data)
 
     def flush(self):
-        if self.flags & 4:
-            self._request(NBD_FLUSH, 0, 0)
+        with self.lock:
+            if self.flags & 4:
+                self._request(NBD_FLUSH, 0, 0)
 
     def close(self):
+        """Say "disconnect" and close. Waits for a request that is under way (from another
+        thread) to finish first, so the two can never be mixed up on the wire."""
+        if self.closed:
+            return
+        free = self.lock.acquire(timeout=15)
+        self.closed = True
         try:
-            self.s.sendall(struct.pack(">IHHQQI", NBD_REQ, 0, NBD_DISC, 0, 0, 0))
-        except OSError:
-            pass
-        self.s.close()
+            if free:                                    # else: a request is stuck; just hang up
+                try:
+                    self.s.sendall(struct.pack(">IHHQQI", NBD_REQ, 0, NBD_DISC, 0, 0, 0))
+                except OSError:
+                    pass
+        finally:
+            if free:
+                self.lock.release()
+        _goodbye(self.s)
+        _open.discard(self)
+        _ended()
 
 
 class FileBackend:

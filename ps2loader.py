@@ -70,6 +70,7 @@ import ps2look
 import ps2mc
 import ps2oplupd
 import ps2paths
+import ps2pfs
 import ps2more
 import ps2ps1
 import ps2rip
@@ -86,7 +87,7 @@ OLD_FIREWALL_RULE = "PS2OPL-SMB-In"      # from the earlier Windows-share approa
 SECTOR = 2048
 CD_MAX_BYTES = 750 * 1024 * 1024      # anything bigger is DVD media
 NAME_MAX = 32                         # OPL title limit in <ID>.<Title>.iso
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 
 GAME_ID_RE = re.compile(r"[A-Z]{4}_\d{3}\.\d{2}")
 OLD_FORMAT_RE = re.compile(r"^([A-Z]{4}_\d{3}\.\d{2})\.(.+)\.(?:iso|zso)$", re.I)
@@ -860,7 +861,8 @@ PROGRESS_RE = re.compile(r"(\d+)%,\s*(.*?remaining)?,?\s*([\d.]+) MB/sec")
 BARE_PERCENT_RE = re.compile(r"^\d+%$")
 HDD_ERRORS = (IsoError, ps2cheats.CheatError, ps2emu.EmuError, ps2rip.RipError, ps2drive.DriveError, ps2fill.FillError, ps2hdd.HddError, ps2extras.ExtraError, ps2info.InfoError,
               ps2mc.CardError, ps2more.MoreError, ps2ps1.Ps1Error, hdlbridge.BackendError,
-              ps2burn.BurnError, ps2usb.UsbError, ps2drivecheck.CheckError, ps2oplupd.OplError, ps2compat.CompatError, OSError)
+              ps2burn.BurnError, ps2usb.UsbError, ps2drivecheck.CheckError, ps2oplupd.OplError, ps2compat.CompatError,
+              ps2pfs.PfsError, OSError)
 
 
 TOC_LINE_RE = re.compile(r"^(DVD|CD)\s+(\d+)KB\s+.*?([A-Z]{4}_\d{3}\.\d{2})\s+(.+?)\s*$")
@@ -886,7 +888,7 @@ def nbd_ready(cfg):
     """Can the PS2's hard drive be reached right now? (Over the network: is OPL's NBD server up.)"""
     if drive_mode(cfg) or cfg.get("hdd_test_image"):
         return True
-    return ps2tools.port_open(cfg["ps2_ip"], 10809, 2.0)
+    return hdlbridge.nbd_port_open(cfg["ps2_ip"], 10809, 2.0)
 
 
 HDDLIST_PATH = os.path.join(APP_DIR, "hddlist.json")   # what was on the PS2 drive when last read
@@ -977,6 +979,61 @@ def save_pending(cfg, game, name, why="interrupted"):
 
 def clear_pending(cfg, game_id):
     _write_pending(_without(cfg, game_id))
+
+
+def save_text_to_opl(cfg, folder, name, old, new, log, on_progress=None):
+    """Replace one small file on the PS2's +OPL partition with new contents.
+
+    folder: "A/B" below the top of +OPL ("" for the top). old: the file as it was when it
+    was opened - if the PS2's copy is no longer that, nothing is changed. The old file is
+    kept on this PC, and the change can be put back with the undo file.
+    Returns (path of the kept old file, undo file)."""
+    partition = cfg.get("hdd_test_opl", ps2hdd.OPL_PARTITION)
+    where = f"{partition}/{folder + '/' if folder else ''}{name}"
+    session = HddSession(cfg)
+    try:
+        with ps2hdd.OplPartition(session.dev, log, on_progress, partition) as opl:
+            there = opl.get(folder, name)
+            if there is None:
+                raise IsoError(f"{where} is no longer on the PS2 - nothing was changed")
+            if there != old:
+                raise IsoError(f"{where} has changed on the PS2 since you opened it - nothing was changed. "
+                               "Close the file, open it again and make your changes to the new one.")
+            keep_dir = os.path.join(BACKUP_DIR, "edited-files")
+            os.makedirs(keep_dir, exist_ok=True)
+            kept = ps2pfs.unique(os.path.join(keep_dir, time.strftime("%Y%m%d-%H%M%S-") + ps2pfs.safe_name(name)))
+            with open(kept, "wb") as f:
+                f.write(old)
+            tmp_dir = tempfile.mkdtemp(prefix="ps2edit_")
+            try:
+                tmp = os.path.join(tmp_dir, name)
+                with open(tmp, "wb") as f:
+                    f.write(new)
+                opl.put(folder, {name: tmp})
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            if opl.get(folder, name) != new:
+                raise IsoError(f"the changed {name} did not read back correctly from the working copy - "
+                               "nothing was sent to the PS2")
+            log(f"PS2 hard drive: writing the changed {where}...")
+            total, undo = opl.commit(BACKUP_DIR, f"edited {where}")
+        session.bridge.cache.clear()
+        # the proof: read the file from the PS2 itself with the explorer's own reader
+        part = [p for p in ps2hdd.read_chain(session.dev) if p["id"] == partition
+                and p["type"] == ps2hdd.TYPE_PFS and not p["flags"] & ps2hdd.FLAG_SUB][0]
+        pfs = ps2pfs.Pfs(session.dev, part)
+        at = pfs.find(f"{folder}/{name}")
+        got = bytearray()
+        if at is not None:
+            pfs.read(pfs.inode(at), got.extend)
+        if at is None or bytes(got) != new:
+            raise IsoError(f"{where} was written but does not read back from the PS2 as it should. "
+                           f"Use 'Undo last change...' now to put the PS2 back (undo file: {undo}).")
+        log(f"PS2 hard drive: {where} changed and read back correctly ({total // 1024} KB written). "
+            f"The file as it was: {kept}. Undo file: {undo}")
+        return kept, undo
+    finally:
+        session.close()
 
 
 def hdd_listing_text(games, totals):
@@ -1911,7 +1968,8 @@ def ps2_status(sessions, now=None):
 LIGHT_ORDER = ("server", "ps2", "link", "hdd")
 # the jobs that use the PS2's hard drive while they run
 HDD_JOBS = {"Send to PS2 HDD", "Copy to this PC", "Undo last change", "Memory card backup",
-            "Memory card restore", "Rename on PS2", "Delete from PS2", "Check game", "Check the PS2 drive"}
+            "Memory card restore", "Rename on PS2", "Delete from PS2", "Check game", "Check the PS2 drive", "PS2 drive explorer",
+            "Save file to PS2"}
 
 
 def status_lights(server_on, level, ps2_text, refused, ps2_on, nbd, drive, sending):
@@ -2162,6 +2220,7 @@ def gui():
     events = queue.Queue()
     cancel = threading.Event()
     busy = {"on": False, "what": ""}
+    held = {"session": None}                            # the drive explorer's open connection to the PS2 drive
 
     root = tk.Tk()
     root.title(f"PS2 Games Network Loader {VERSION}")
@@ -2466,11 +2525,22 @@ def gui():
             if todo:
                 run_bg(job, "Check new games", quiet=True)
 
+    def drop_held():
+        """Close the drive explorer's connection to the PS2 drive, if it has one open."""
+        session, held["session"] = held["session"], None
+        if session:
+            try:
+                session.close()
+            except Exception:                           # it may already be dead
+                pass
+
     def run_bg(fn, what="job", quiet=False):
         if busy["on"]:
             if not quiet:
                 messagebox.showinfo("Busy", f"Wait for '{busy['what']}' to finish.")
             return False
+        if what != "PS2 drive explorer":
+            drop_held()                                 # the PS2 takes one connection at a time
         busy["on"], busy["what"] = True, what
         cancel.clear()
 
@@ -2600,11 +2670,17 @@ def gui():
             if scan["ticks"] % 10 == 2 and not seen["busy"]:
                 seen["busy"] = True                      # is the PS2 on? is its NBD server started?
 
+                # once the NBD server has been seen, look in on it only once a minute: every
+                # look is a visit the PS2 has to deal with
+                seldom = seen["nbd"] is True and scan["ticks"] % 60 != 2
+
                 def probe(ip=cfg["ps2_ip"], linked=level in ("playing", "menu"),
-                          quiet=level == "playing" or bool(busy["on"])):
+                          quiet=(level == "playing" or bool(busy["on"]) or held["session"] is not None
+                                 or seldom)):
                     try:
-                        # never knock on the NBD port while a game is playing or a job is running
-                        nbd = None if quiet else ps2tools.port_open(ip, 10809, 1.0)
+                        # never knock on the NBD port while a game is playing, a job is running or
+                    # the drive explorer has its connection open
+                        nbd = None if quiet else hdlbridge.nbd_port_open(ip, 10809, 1.0)
                         on = True if (linked or nbd) else ps2tools.ping(ip)
                         if seen["ip"] == ip or seen["ip"] is None:
                             seen["ps2"] = on
@@ -5083,6 +5159,487 @@ def gui():
         win.controls = {"items": items, "flip": flip, "save": save, "note": v_note, "which": v_which,
                         "ver": v_ver, "ver_box": ver_box}
 
+    # ---- PS2 drive explorer: look at the folders and files on the PS2 drive (read-only) ----
+    def on_explore():
+        sync_cfg()
+        set_hdd_mode(cfg)
+        TITLE = "PS2 drive explorer"
+        KINDS = {"files": "Files and folders", "game": "Game", "system": "System (nothing to open)",
+                 "free": "Free space", "other": "Other (cannot be opened)"}
+        win = tk.Toplevel(root)
+        win.title(TITLE)
+        win.geometry("900x580")
+        # where we are: part None is the list of partitions; trail is the folders opened below it
+        state = {"part": None, "trail": [], "rows": {}, "cache": {}, "said": 0.0, "open": True,
+                 "editors": [], "viewers": [], "want": 0}
+        v_path = tk.StringVar(value="PS2 hard drive")
+        v_note = tk.StringVar()
+
+        def size_text(n):
+            if n < 1024:
+                return f"{n} bytes"
+            if n < 1 << 20:
+                return f"{n / 1024:.0f} KB"
+            return fmt_size(n) if n >= 10 << 20 else f"{n / (1 << 20):.1f} MB"
+
+        def say(text):
+            if state["open"]:
+                v_note.set(text)
+
+        def say_soon(text):
+            """From the working thread, at most a few times a second."""
+            if time.time() - state["said"] > 0.3:
+                state["said"] = time.time()
+                events.put(("call", lambda: say(text)))
+
+        def bg(work, then, doing, again=True):
+            """Run work(drive) off the window's thread, then hand the result to then() back on it.
+            Problems are shown in this window.
+
+            ONE read-only connection to the PS2 drive is opened and kept for as long as this
+            window is open: the PS2's NBD server stops answering if it is connected to and
+            dropped again for every click. again: if the connection turns out to be dead,
+            connect once more and repeat the work."""
+            say(doing)
+
+            def job():
+                try:
+                    for attempt in (1, 2):
+                        fresh = held["session"] is None
+                        if fresh:
+                            held["session"] = HddSession(cfg, read_only=True)
+                        try:
+                            result = work(held["session"].dev)
+                            break
+                        except (hdlbridge.BackendError, ConnectionError, TimeoutError):
+                            drop_held()                 # the connection is no use any more
+                            if fresh or not again or attempt == 2:
+                                raise
+                except HDD_ERRORS as e:
+                    text = "Stopped, as requested." if str(e) == "cancelled" else admin_hint(str(e))
+                    stamp(f"drive explorer: {text}")
+                    events.put(("call", lambda: say(text)))
+                    return
+                finally:
+                    if not state["open"]:
+                        drop_held()                     # the window was closed meanwhile
+                events.put(("call", lambda: state["open"] and then(result)))
+            state["want"] += 1                          # a newer request replaces one still waiting
+            if run_bg(job, TITLE, quiet=True):
+                return
+            if not again:                               # a copy: never started behind the user's back
+                say(f"The program is busy with '{busy['what']}'. Try again when that has finished.")
+                return
+            say(f"Waiting for '{busy['what']}' to finish...")
+            mine = state["want"]
+            win.after(1000, lambda: state["open"] and state["want"] == mine and bg(work, then, doing))
+
+        def on_shut():
+            """The window is closing: let go of the PS2 drive."""
+            unsaved = [e for e in state["editors"] if e.winfo_exists() and not e.controls["locked"]
+                       and e.controls["changed"]()]
+            if unsaved and not messagebox.askyesno(
+                    TITLE, f"{len(unsaved)} open file(s) have changes that are not saved to the PS2.\n\n"
+                           "Close and lose them?", default="no", parent=win):
+                return
+            state["open"] = False
+            if busy["on"] and busy["what"] == TITLE:
+                cancel.set()                            # the job closes the connection when it stops
+            else:
+                drop_held()
+            win.destroy()
+
+        def show(rows, summary):
+            """rows: (name, type, size, changed, what) - what is kept for opening and copying."""
+            table.delete(*table.get_children())
+            state["rows"].clear()
+            for name, kind, size, when, what in rows:
+                state["rows"][table.insert("", "end", values=(name, kind, size, when))] = what
+            v_path.set("  >  ".join(["PS2 hard drive"] + ([state["part"]["name"]] if state["part"] else [])
+                                    + [name for name, _at in state["trail"]]))
+            b_up.state(["!disabled"] if state["part"] else ["disabled"])
+            say(summary)
+
+        def show_drive(found):
+            state["part"], state["trail"] = None, []
+            state["cache"]["drive"] = found
+            holding = sum(1 for p in found if p["kind"] == "files")
+            show([(p["name"], KINDS[p["kind"]] + (f":  {p['title']}" if p["title"] else ""),
+                   size_text(p["size"]), "", p) for p in found],
+                 f"{len(found)} partitions: {holding} with files, "
+                 f"{sum(1 for p in found if p['kind'] == 'game')} game(s). Double-click one to look inside "
+                 "(for a game: the files on its disc). Looking changes nothing on the PS2.")
+
+        def show_folder(part, trail, entries, problem=""):
+            state["part"], state["trail"] = part, trail
+            if problem:
+                problem = "  NOTE: " + problem + "."
+            show([(e["name"], "Folder" if e["dir"] else "Shortcut" if e["link"] else "File",
+                   "" if e["dir"] else size_text(e["size"]), e["when"], e) for e in entries],
+                 f"{sum(1 for e in entries if e['dir'])} folder(s), "
+                 f"{sum(1 for e in entries if not e['dir'])} file(s), "
+                 f"{size_text(sum(e['size'] for e in entries if not e['dir']))}." + problem
+                 if entries else "This folder is empty." + problem)
+
+        def load_drive():
+            if "drive" in state["cache"]:
+                show_drive(state["cache"]["drive"])
+                return
+            bg(ps2pfs.partitions, show_drive, "Reading the PS2 drive...")
+
+        def load_folder(part, trail):
+            at = trail[-1][1] if trail else None
+            key = (part["part"]["start"], at)
+            if key in state["cache"]:
+                show_folder(part, trail, *state["cache"][key])
+                return
+            name = trail[-1][0] if trail else part["name"]
+
+            def work(dev):
+                volume = ps2pfs.Volume(dev, part)
+                entries = volume.listdir(
+                    at, lambda n, total: say_soon(f"Reading '{name}': {n} of {total}..."), cancel)
+                return entries, volume.problem if at is None else ""
+
+            def then(found):
+                state["cache"][key] = found
+                show_folder(part, trail, *found)
+            bg(work, then, f"Reading '{name}'...")
+
+        def on_open(_event=None):
+            picked = [state["rows"][i] for i in table.selection() if i in state["rows"]]
+            if len(picked) != 1:
+                return
+            what = picked[0]
+            if state["part"] is None:
+                if what["kind"] in ("files", "game"):
+                    load_folder(what, [])
+                else:
+                    say(f"'{what['name']}' has nothing in it that can be opened.")
+            elif what["dir"]:
+                load_folder(state["part"], state["trail"] + [(what["name"], what["at"])])
+            elif what["link"] or what["size"] > ps2pfs.VIEW_MAX:
+                say(f"'{what['name']}' is too big to show here ({size_text(what['size'])}). To look at it, "
+                    "select it and click 'Copy to this PC...'.")
+            else:
+                open_text(what)
+
+        def open_text(what):
+            """Read a small file and show it in a window of its own: text to read or change,
+            a picture, or - for anything else - the words in it and its raw bytes."""
+            part, trail, name = state["part"], list(state["trail"]), what["name"]
+
+            def work(dev):
+                pfs = ps2pfs.Volume(dev, part)
+                data = bytearray()
+                pfs.read(pfs.inode(what["at"]), data.extend, cancel)
+                return bytes(data)
+
+            def then(data):
+                parsed = ps2pfs.as_text(data)
+                say(f"'{name}' is open in its own window.")
+                if parsed is not None:
+                    edit_text(part, trail, name, data, parsed)
+                elif not show_picture(name, data):
+                    show_raw(part, trail, name, data)
+            bg(work, then, f"Reading '{name}'...")
+
+        def show_picture(name, data):
+            """A window with the picture, if the file is one this PC can show. True if shown."""
+            try:
+                import io
+                from PIL import Image, ImageTk
+                img = Image.open(io.BytesIO(data))
+                img.load()
+                size = img.size
+                img.thumbnail((860, 600))
+                picture = ImageTk.PhotoImage(img)
+            except Exception:                           # not a picture, or pictures cannot be shown
+                return False
+            pic = tk.Toplevel(win)
+            pic.title(f"{name}  -  on the PS2 drive")
+            label = ttk.Label(pic, image=picture)
+            label.image = picture                       # keep it alive
+            label.pack(padx=10, pady=10)
+            ttk.Label(pic, text=f"{name}  -  {size[0]} x {size[1]}, {size_text(len(data))}"
+                      + ("  (shown smaller)" if img.size != size else "")).pack(padx=10, pady=(0, 6))
+            ttk.Button(pic, text="Close", command=pic.destroy).pack(pady=(0, 10))
+            pic.controls = {"kind": "picture", "size": size}
+            state["viewers"].append(pic)
+            return True
+
+        def show_raw(part, trail, name, data):
+            """A file that is neither text nor a picture: the words found in it, then its bytes."""
+            folder = "/".join(n for n, _at in trail)
+            where = f"{part['name']}/{folder + '/' if folder else ''}{name}"
+            words, more = ps2pfs.readable(data)
+            raw = tk.Toplevel(win)
+            raw.title(f"{name}  -  on the PS2 drive")
+            raw.geometry("860x600")
+            bar_raw = ttk.Frame(raw, padding=8)
+            bar_raw.pack(side="bottom", fill="x")
+            ttk.Label(raw, wraplength=820, justify="left", text=(
+                f"{where}  -  {size_text(len(data))}. This is not a text file, so it cannot be changed here. "
+                "Shown: the readable words found in it, then the file byte by byte.")).pack(
+                side="bottom", anchor="w", padx=10, pady=(4, 0))
+            body = ttk.Frame(raw)
+            body.pack(fill="both", expand=True, padx=8, pady=(8, 0))
+            box = ps2look.flat(tk.Text(body, wrap="none", font=("Consolas", 10), padx=6, pady=4))
+            ys = ttk.Scrollbar(body, orient="vertical", command=box.yview)
+            box.configure(yscrollcommand=ys.set)
+            ys.pack(side="right", fill="y")
+            box.pack(side="left", fill="both", expand=True)
+            box.insert("end", "READABLE WORDS IN THIS FILE\n\n")
+            box.insert("end", ("\n".join(words) if words else "(none)") + ("\n(and more)" if more else ""))
+            box.insert("end", "\n\n\nTHE FILE, BYTE BY BYTE\n\n" + ps2pfs.raw_dump(data))
+            if len(data) > ps2pfs.RAW_SHOWN:
+                box.insert("end", f"\n\n(only the first {size_text(ps2pfs.RAW_SHOWN)} is listed; "
+                                  "use 'Save a copy on this PC...' for the whole file)")
+            box.configure(state="disabled")
+
+            def save_copy():
+                path = filedialog.asksaveasfilename(parent=raw, title="Save a copy on this PC", initialfile=name)
+                if path:
+                    try:
+                        with open(path, "wb") as f:
+                            f.write(data)
+                    except OSError as e:
+                        messagebox.showerror(TITLE, str(e), parent=raw)
+            ttk.Button(bar_raw, text="Save a copy on this PC...", command=save_copy).pack(side="left")
+            ttk.Button(bar_raw, text="Close", command=raw.destroy).pack(side="right")
+            raw.controls = {"kind": "raw", "box": box, "words": words}
+            state["viewers"].append(raw)
+
+        def edit_text(part, trail, name, data, parsed):
+            text, encoding, newline = parsed
+            folder = "/".join(n for n, _at in trail)
+            opl_name = cfg.get("hdd_test_opl", ps2hdd.OPL_PARTITION)
+            where = f"{part['name']}/{folder + '/' if folder else ''}{name}"
+            if part["name"] != opl_name:
+                locked = (f"Read only: from here, files can only be changed on {opl_name}. "
+                          "'Save a copy on this PC...' still works.")
+            elif any(" " in n or not n.isascii() for n in [name] + [n for n, _at in trail]):
+                locked = ("Read only: this file or its folder has a space or an unusual letter in its name, "
+                          "which the tool that writes to the PS2 cannot handle.")
+            else:
+                locked = ""
+            cur = {"data": data}                        # the file as it is on the PS2
+            ed = tk.Toplevel(win)
+            ed.title(f"{name}  -  on the PS2 drive")
+            ed.geometry("820x600")
+            v_ed = tk.StringVar(value=locked or
+                                f"{where}  -  {size_text(len(data))}. Change it, then click 'Save to the PS2'.")
+            bar_ed = ttk.Frame(ed, padding=8)
+            bar_ed.pack(side="bottom", fill="x")
+            ttk.Label(ed, textvariable=v_ed, wraplength=780, justify="left").pack(
+                side="bottom", anchor="w", padx=10, pady=(4, 0))
+            body = ttk.Frame(ed)
+            body.pack(fill="both", expand=True, padx=8, pady=(8, 0))
+            box = ps2look.flat(tk.Text(body, wrap="none", font=("Consolas", 10), undo=True, padx=6, pady=4))
+            ys = ttk.Scrollbar(body, orient="vertical", command=box.yview)
+            xs = ttk.Scrollbar(body, orient="horizontal", command=box.xview)
+            box.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
+            ys.pack(side="right", fill="y")
+            xs.pack(side="bottom", fill="x")
+            box.pack(side="left", fill="both", expand=True)
+            box.insert("1.0", text)
+            box.edit_reset()
+            if locked:
+                box.configure(state="disabled")
+
+            def now():
+                return ps2pfs.from_text(box.get("1.0", "end-1c"), encoding, newline)
+
+            def changed():
+                try:
+                    return now() != cur["data"]
+                except UnicodeEncodeError:
+                    return True
+
+            def saved(new, kept):
+                cur["data"] = new
+                if ed.winfo_exists():
+                    v_ed.set(f"Saved to the PS2 and read back correctly. The file as it was is kept in {kept}. "
+                             "'Undo last change...' on the hard drive tab puts the PS2 back. "
+                             "OPL reads its settings when it starts, so restart OPL to see the change.")
+                state["cache"].clear()                  # sizes and dates in the explorer are out of date
+                root.after(600, lambda: state["open"] and not busy["on"] and refresh())
+
+            def save(ask=True):
+                try:
+                    new = now()
+                except UnicodeEncodeError:
+                    messagebox.showerror(TITLE, "There is a letter or symbol in the text that this file "
+                                                "cannot hold. Remove it and save again.", parent=ed)
+                    return
+                if new == cur["data"]:
+                    v_ed.set("Nothing has been changed, so there is nothing to save.")
+                    return
+                if len(new) > ps2pfs.TEXT_MAX:
+                    messagebox.showerror(TITLE, "The text is now too big to save from here (over 1 MB).", parent=ed)
+                    return
+                if busy["on"]:
+                    v_ed.set(f"The program is busy with '{busy['what']}'. Save again when that has finished.")
+                    return
+                about = fmt_duration(part["size"] / (HDD_READ_MB_PER_SEC * 2 ** 20) + 30)
+                if ask and not messagebox.askyesno(
+                        TITLE,
+                        f"Write the changed '{name}' to the PS2's hard drive?\n\n"
+                        "THIS CHANGES THE PS2 DRIVE.\n\n"
+                        f"The program first reads the PS2's whole settings area ({size_text(part['size'])}, "
+                        f"about {about} over the network), changes the file on a working copy on this PC, "
+                        "then writes only what changed and reads it back to be sure.\n\n"
+                        "The file as it was is kept on this PC, and 'Undo last change...' on the hard drive "
+                        "tab can put the PS2 back.\n\nLeave the PS2 on the NBD screen until it has finished.",
+                        icon="warning", default="no", parent=ed):
+                    return
+                old = cur["data"]
+
+                def job():
+                    stamp(f"PS2 hard drive: saving the changed {where} (reading the settings area first)...")
+                    kept, _undo = save_text_to_opl(cfg, folder, name, old, new, stamp,
+                                                   lambda pct: events.put(("progress", pct)))
+                    events.put(("call", lambda: saved(new, kept)))
+                if run_bg(job, "Save file to PS2"):
+                    v_ed.set(f"Saving to the PS2 (about {about})... The log in the main window shows how far "
+                             "it has got. Do not turn the PS2 off.")
+
+            def save_copy():
+                try:
+                    new = now()
+                except UnicodeEncodeError:
+                    new = box.get("1.0", "end-1c").encode("utf-8")
+                path = filedialog.asksaveasfilename(parent=ed, title="Save a copy on this PC", initialfile=name)
+                if path:
+                    try:
+                        with open(path, "wb") as f:
+                            f.write(new)
+                    except OSError as e:
+                        messagebox.showerror(TITLE, str(e), parent=ed)
+                        return
+                    v_ed.set(f"A copy was saved on this PC: {os.path.normpath(path)}. The PS2 was not changed.")
+
+            def shut():
+                if not locked and changed() and not messagebox.askyesno(
+                        TITLE, f"'{name}' has changes that are not saved to the PS2.\n\nClose and lose them?",
+                        default="no", parent=ed):
+                    return
+                ed.destroy()
+
+            if not locked:
+                ttk.Button(bar_ed, text="Save to the PS2", command=save, style="Accent.TButton").pack(side="left")
+            ttk.Button(bar_ed, text="Save a copy on this PC...", command=save_copy).pack(side="left", padx=4)
+            ttk.Button(bar_ed, text="Close", command=shut).pack(side="right")
+            ed.protocol("WM_DELETE_WINDOW", shut)
+            ed.controls = {"box": box, "save": save, "note": v_ed, "locked": locked, "changed": changed,
+                           "shut": shut}
+            state["editors"].append(ed)
+            box.focus_set()
+
+        def go_up(_event=None):
+            if state["part"] is None:
+                return
+            if state["trail"]:
+                load_folder(state["part"], state["trail"][:-1])
+            else:
+                load_drive()
+
+        def refresh():
+            state["cache"].clear()
+            if state["part"] is None:
+                load_drive()
+            else:
+                load_folder(state["part"], state["trail"])
+
+        def copy_to(folder):
+            """Copy what is selected into a folder on this PC."""
+            picked = [state["rows"][i] for i in table.selection() if i in state["rows"]]
+            if state["part"] is None:                   # whole partitions
+                jobs = [(p, [(p["name"], None, True)]) for p in picked if p["kind"] == "files"]
+            else:
+                jobs = [(state["part"], [(e["name"], e["at"], e["dir"]) for e in picked])]
+            names = [name for _part, items in jobs for name, _at, _dir in items]
+
+            def work(dev):
+                files = size = links = 0
+                for part, items in jobs:
+                    pfs = ps2pfs.Volume(dev, part)
+                    steps, total, left_out = ps2pfs.plan_copy(
+                        pfs, items, folder,
+                        lambda n, found: say_soon(f"Looking through the folders: {n} file(s), "
+                                                  f"{size_text(found)} so far..."), cancel)
+                    if shutil.disk_usage(folder).free < total + (64 << 20):
+                        raise IsoError(f"not enough room in {folder}: {size_text(total)} is needed")
+
+                    def progress(n, done, total, name):
+                        events.put(("progress", done * 100 / (total or 1)))
+                        say_soon(f"Copying '{name}'  -  {size_text(done)} of {size_text(total)}"
+                                 f"  ({n} file(s) done). 'Stop' leaves what is already copied.")
+                    n, done = ps2pfs.run_copy(pfs, steps, total, progress, cancel)
+                    files, size, links = files + n, size + done, links + left_out
+                return files, size, links
+
+            def then(result):
+                files, size, links = result
+                text = (f"{files} file(s), {size_text(size)}, copied to {folder}"
+                        + (f" ({links} shortcut(s) were left out)" if links else "") + ".")
+                stamp(f"drive explorer: {', '.join(names[:6])}{'...' if len(names) > 6 else ''}: {text}")
+                say("Done: " + text)
+            stamp(f"drive explorer: copying {', '.join(names[:6])}{'...' if len(names) > 6 else ''} "
+                  f"from the PS2 drive to {folder} (the PS2 is not changed)...")
+            bg(work, then, "Looking through the folders...", again=False)
+
+        def on_copy():
+            picked = [state["rows"][i] for i in table.selection() if i in state["rows"]]
+            if state["part"] is None:
+                picked = [p for p in picked if p["kind"] == "files"]
+            if not picked:
+                messagebox.showinfo(
+                    TITLE, "Select one or more files or folders in the list first."
+                    if state["part"] else
+                    "Select one or more partitions that say 'Files and folders' first.\n\n"
+                    "(A whole game is copied with 'Copy to this PC...' above the list of games. To copy "
+                    "single files out of a game, open the game here first.)", parent=win)
+                return
+            if busy["on"]:
+                say(f"The program is busy with '{busy['what']}'. Try again when that has finished.")
+                return
+            folder = filedialog.askdirectory(parent=win, title="Folder on this PC to copy into")
+            if folder:
+                copy_to(os.path.normpath(folder))
+
+        top = ttk.Frame(win, padding=8)
+        top.pack(fill="x")
+        b_up = ttk.Button(top, text="Up", width=6, command=go_up)
+        b_up.pack(side="left")
+        ttk.Button(top, text="Refresh", command=refresh).pack(side="left", padx=4)
+        ttk.Label(top, textvariable=v_path, style="Title.TLabel").pack(side="left", padx=10)
+        bottom = ttk.Frame(win, padding=8)
+        bottom.pack(side="bottom", fill="x")
+        ttk.Button(bottom, text="Copy to this PC...", command=on_copy, style="Accent.TButton").pack(side="left")
+        ttk.Button(bottom, text="Stop", command=cancel.set).pack(side="left", padx=4)
+        ttk.Button(bottom, text="Close", command=on_shut).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", on_shut)
+        ttk.Label(win, textvariable=v_note, wraplength=860, justify="left").pack(
+            side="bottom", anchor="w", padx=10, pady=(4, 0))
+        frame, table = make_table(win, (("title", "Name", 330, "w"), ("kind", "Type", 270, "w"),
+                                        ("len", "Size", 90, "e"), ("when", "Changed", 130, "w")), "extended")
+        for col in ("title", "kind", "len", "when"):    # kept in folder order: no sorting by heading
+            table.heading(col, command="")
+        frame.pack(fill="both", expand=True, padx=8)
+        table.bind("<Double-1>", on_open)
+        table.bind("<Return>", on_open)
+        table.bind("<BackSpace>", go_up)
+        win.controls = {"table": table, "state": state, "open": on_open, "up": go_up, "refresh": refresh,
+                        "copy": copy_to, "note": v_note, "path": v_path}
+        if not drive_mode(cfg) and not cfg.get("hdd_test_image") and not seen["nbd"]:
+            b_up.state(["disabled"])
+            say("The PS2 is not ready. On the PS2: OPL menu > Start NBD Server, and wait for "
+                "'NBD Server running'. Then click Refresh.")
+        else:
+            load_drive()
+        return win
+
     # ---- read-only health check of the PS2 drive ----
     def on_drive_check():
         sync_cfg()
@@ -6280,6 +6837,7 @@ def gui():
     ttk.Button(hdd_more, text="Send artwork, settings and cheats to PS2 HDD...",
                command=on_hdd_covers).pack(side="left", padx=4)
     ttk.Button(hdd_more, text="Undo last change...", command=on_hdd_undo).pack(side="left")
+    ttk.Button(hdd_more, text="Explore the PS2 drive...", command=on_explore).pack(side="left", padx=4)
     hdd_card = ttk.Frame(tab_hdd)
     hdd_card.pack(fill="x", padx=4, pady=(0, 4))
     ttk.Label(hdd_card, text="Memory card:").pack(side="left")
@@ -6378,6 +6936,8 @@ def gui():
         log(f"(drag and drop is not available: {e})")
 
     def force_close():
+        drop_held()
+        hdlbridge.close_all()                           # tell the PS2 we are going, whatever is running
         plays.save()
         if tray["obj"]:
             tray["obj"].close()
