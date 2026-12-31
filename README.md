@@ -15,10 +15,10 @@ there is nothing to change in Windows.
 ## What it does
 
 - **Play over the network.** Point it at a folder of `.iso` files; the PS2 reads them while you play.
-- **Send games to the PS2's internal hard drive**, over the network or with the drive plugged into the PC. Each game's cover, settings and cheats follow it, a check finds and repairs missing covers, and the send queue shows each game's cover.
+- **Send games to the PS2's internal hard drive**, over the network or with the drive plugged into the PC. Each game's cover, settings and cheats follow it, a check finds and repairs missing covers, and the send queue shows each game's cover. Games can be added to a send that is already running, and waiting ones taken out again.
 - **Look inside the PS2's hard drive**: browse its folders and files (OPL settings, art, virtual memory cards, and the files on each installed game's disc) and copy them to the PC. Text files such as OPL's settings can be opened, and those on `+OPL` changed and saved back (the old file is kept and the change can be undone).
 - **Put games on a USB stick** in the format OPL wants (large games are split automatically).
-- **Tidy the library**: names, cover art, duplicates, bad-copy check, `.zso` compression.
+- **Tidy the library**: names, cover art, duplicates, bad-copy check, `.zso` compression. Right-click a game for a menu of the common actions.
 - **Status lights** show at a glance whether the server, the PS2, the games link and the PS2 drive are ready.
 - **"What's wrong?"** tests each part and says in plain words what to fix. It also explains OPL's error numbers (300, 301 ...).
 - Extras: PS1 games (POPStarter), cheats, widescreen patches, per-game fixes, virtual memory cards with dated safety copies, memory card backup, themes, OPL updates, a disc file for burning (ESR), notes and favourites, light and dark look.
@@ -66,6 +66,11 @@ Honest status, so you know what to expect:
 | PS2 drive explorer: browsing, opening and copying files | |
 
 If something on the right-hand side fails for you, please open an Issue and say what you saw.
+
+**OPL's NBD server accepts only five connections each time it is started** (measured on a real PS2 with
+OPL 1.2.0 Beta: it never frees a connection that has used the drive, and then refuses new ones while still
+showing "NBD Server running"). This program therefore keeps one connection for as long as it is open, and
+the PS2 hard drive light shows how many are used. When five are used, stop and start the NBD server on the PS2.
 
 **Take care with the PS2 hard drive features.** They write to the drive. The program keeps an
 undo copy of what it changes, but back up anything you cannot replace first.

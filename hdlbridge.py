@@ -14,6 +14,7 @@ Run:  python hdlbridge.py <ps2-ip> [--read-only]
 
 import atexit
 import os
+import json
 import socket
 import struct
 import sys
@@ -56,6 +57,37 @@ _gate = {"ended": 0.0, "lock": threading.Lock()}
 _open = weakref.WeakSet()               # every NBDBackend that is connected right now
 
 
+# ---- how many of the PS2 server's connections have been used since it was started ----
+SLOTS = 5                               # OPL's NBD server stops accepting after this many (measured)
+_slots = {"used": 0, "path": None}
+
+
+def slots_file(path):
+    """Keep the count in this file, so it survives closing and reopening the program."""
+    _slots["path"] = path
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            _slots["used"] = max(0, int(json.load(f).get("used", 0)))
+    except (OSError, ValueError, AttributeError, TypeError):
+        _slots["used"] = 0
+
+
+def slots_used():
+    return _slots["used"]
+
+
+def _slots_set(n):
+    if n == _slots["used"]:
+        return
+    _slots["used"] = n
+    if _slots["path"]:
+        try:
+            with open(_slots["path"], "w", encoding="utf-8") as f:
+                json.dump({"used": n}, f)
+        except OSError:
+            pass
+
+
 def _wait_gap():
     """Before connecting; call with the gate lock held."""
     left = NBD_GAP - (time.time() - _gate["ended"])
@@ -95,12 +127,23 @@ def _goodbye(sock):
 
 def nbd_port_open(host, port=10809, timeout=2.0):
     """Is the PS2's NBD server accepting connections? A complete, polite visit: connect,
-    hear its greeting, say "abort" (the NBD way to leave during the handshake), close."""
+    hear its greeting, say "abort" (the NBD way to leave during the handshake), close.
+    When the program already has its one kept connection, that is asked instead: the
+    server serves one client at a time, so a knock would only be kept waiting."""
+    with _kept["lock"]:
+        dev = _kept["dev"]
+        if dev is not None and _kept["key"][:2] == (host, int(port)):
+            if dev.lock.locked() or dev.alive(max(timeout, 3.0)):
+                return True
+            _drop_kept()                                # it has gone: the PS2's server was restarted
+            _slots_set(0)
     with _gate["lock"]:
         _wait_gap()
         try:
             sock = socket.create_connection((host, int(port)), timeout=timeout)
-        except OSError:
+        except OSError as e:
+            if isinstance(e, ConnectionRefusedError):
+                _slots_set(0)                           # not listening: it starts afresh next time
             return False                                # nothing was connected, so no gap is needed
         try:
             sock.settimeout(max(timeout, 2.0))
@@ -188,6 +231,23 @@ class NBDBackend:
             if self.flags & 4:
                 self._request(NBD_FLUSH, 0, 0)
 
+    def alive(self, timeout=5.0):
+        """Does the PS2 still answer on this connection? (Reads one sector.)"""
+        if self.closed:
+            return False
+        if not self.lock.acquire(timeout=timeout):
+            return True                                 # busy with a request: it is in use, so alive
+        try:
+            self.s.settimeout(timeout)
+            self._request(NBD_READ, 0, SECTOR)
+            self._rx(SECTOR)
+            self.s.settimeout(30)
+            return True
+        except (OSError, BackendError, struct.error):
+            return False
+        finally:
+            self.lock.release()
+
     def close(self):
         """Say "disconnect" and close. Waits for a request that is under way (from another
         thread) to finish first, so the two can never be mixed up on the wire."""
@@ -207,6 +267,76 @@ class NBDBackend:
         _goodbye(self.s)
         _open.discard(self)
         _ended()
+
+
+# OPL's NBD server never frees a connection that has read or written the drive, however it
+# is ended, and it has room for five (measured on a real PS2: the sixth is refused until
+# the server is restarted). So the program keeps ONE connection and uses it for every job.
+_kept = {"dev": None, "key": None, "lock": threading.RLock(), "made": 0}
+
+
+def _drop_kept():
+    """Forget the kept connection (call with the _kept lock held)."""
+    dev, _kept["dev"], _kept["key"] = _kept["dev"], None, None
+    if dev is not None:
+        try:
+            dev.close()
+        except Exception:
+            pass
+
+
+class _Lease:
+    """What a job gets: the kept connection, with a close() that only hands it back."""
+
+    def __init__(self, dev):
+        self._dev, self._done = dev, False
+        self.size, self.flags = dev.size, dev.flags
+
+    def _use(self):
+        if self._done:
+            raise BackendError("the connection to the PS2 has been closed")
+        return self._dev
+
+    def read(self, offset, length):
+        return self._use().read(offset, length)
+
+    def write(self, offset, data):
+        return self._use().write(offset, data)
+
+    def flush(self):
+        return self._use().flush()
+
+    def close(self):
+        self._done = True                               # the connection itself stays open
+
+
+def connect(host, port=10809, export="hdd0"):
+    """The program's one connection to the PS2's NBD server (opened now if need be)."""
+    key = (host, int(port), export)
+    with _kept["lock"]:
+        dev = _kept["dev"]
+        if dev is not None and _kept["key"] != key:
+            _drop_kept()                                # another export is wanted
+            dev = None
+        elif dev is not None and not dev.alive(5.0):
+            _drop_kept()                                # it has gone: the PS2's server was restarted
+            _slots_set(0)
+            dev = None
+        if dev is None:
+            try:
+                dev = NBDBackend(host, int(port), export)
+            except ConnectionRefusedError:
+                _slots_set(0)
+                raise
+            _kept["dev"], _kept["key"] = dev, key
+            _kept["made"] += 1
+            _slots_set(_slots["used"] + 1)
+        return _Lease(dev)
+
+
+def connections_made():
+    """How many real connections this run of the program has opened (each costs the PS2 a slot)."""
+    return _kept["made"]
 
 
 class FileBackend:
