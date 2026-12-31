@@ -15,7 +15,7 @@ there is nothing to change in Windows.
 ## What it does
 
 - **Play over the network.** Point it at a folder of `.iso` files; the PS2 reads them while you play.
-- **Send games to the PS2's internal hard drive**, over the network or with the drive plugged into the PC.
+- **Send games to the PS2's internal hard drive**, over the network or with the drive plugged into the PC. Each game's cover, settings and cheats follow it, and a check finds and repairs missing covers.
 - **Look inside the PS2's hard drive**: browse its folders and files (OPL settings, art, virtual memory cards, and the files on each installed game's disc) and copy them to the PC. Text files such as OPL's settings can be opened, and those on `+OPL` changed and saved back (the old file is kept and the change can be undone).
 - **Put games on a USB stick** in the format OPL wants (large games are split automatically).
 - **Tidy the library**: names, cover art, duplicates, bad-copy check, `.zso` compression.

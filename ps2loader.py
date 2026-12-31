@@ -87,7 +87,7 @@ OLD_FIREWALL_RULE = "PS2OPL-SMB-In"      # from the earlier Windows-share approa
 SECTOR = 2048
 CD_MAX_BYTES = 750 * 1024 * 1024      # anything bigger is DVD media
 NAME_MAX = 32                         # OPL title limit in <ID>.<Title>.iso
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 
 GAME_ID_RE = re.compile(r"[A-Z]{4}_\d{3}\.\d{2}")
 OLD_FORMAT_RE = re.compile(r"^([A-Z]{4}_\d{3}\.\d{2})\.(.+)\.(?:iso|zso)$", re.I)
@@ -1319,8 +1319,11 @@ def clear_unpacked(cfg):
         pass
 
 
+ART_STATUS = "Sending cover"             # queue status while a game's artwork follows it
+
+
 def send_to_hdd(cfg, games, log, on_progress=None, cancel=None, on_status=None, verify=False,
-                stop_after=None):
+                stop_after=None, art=False):
     """Install library games onto the PS2 HDD. Returns the number installed.
 
     on_progress(index, phase, percent, MB/s)   phase is "send" or "check"
@@ -1466,14 +1469,14 @@ def send_to_hdd(cfg, games, log, on_progress=None, cancel=None, on_status=None, 
                 except (IsoError, OSError) as e:        # the check itself could not be done
                     ok, msg = None, str(e)
                 if ok is None:
-                    status(i, "Done - could not check")
+                    result = "Done - could not check"
                     log(f"{label}: installed, but the check could not be run ({msg}). "
                         "Use 'Check against PC copy' on the PS2 hard drive tab later.")
                 elif ok:
-                    status(i, "Done - checked OK")
+                    result = "Done - checked OK"
                     log(f"{label}: check passed - {msg}")
                 elif msg == "check cancelled":
-                    status(i, "Done - not checked")
+                    result = "Done - not checked"
                     log(f"{label}: installed; the check was cancelled")
                 else:
                     save_pending(cfg, g, games[i]["title"], "bad")
@@ -1484,7 +1487,22 @@ def send_to_hdd(cfg, games, log, on_progress=None, cancel=None, on_status=None, 
                         "Send it again: the bad copy is removed first. Stopping here.")
                     break
             else:
-                status(i, "Done")
+                result = "Done"
+            if art and not (cancel is not None and cancel.is_set()):
+                # the game is on the PS2: now its cover, settings and cheats (and any that
+                # an earlier game is still missing), over the same connection
+                status(i, ART_STATUS)
+                log(f"{label}: sending its cover, settings and cheats...")
+                try:
+                    send_covers_to_hdd(cfg, log, session=session)
+                    result += ", cover sent"
+                except HDD_ERRORS as e:
+                    art = False                         # do not try again after every game
+                    result += ", NO cover"
+                    log(f"{label}: the game is fine, but its cover and settings were not sent ({e}).\n"
+                        "No more covers are sent in this run. When it has finished, use "
+                        "'Check covers...' on the PS2 hard drive tab.")
+            status(i, result)
         on_drive, totals = session.listing()
         log(f"PS2 hard drive now holds {len(on_drive)} game(s). "
             + hdd_after(cfg) + " The games are in OPL's HDD Games list.")
@@ -1658,10 +1676,12 @@ def merge_game_cfg(pc_text, ps2_text):
     return "".join(f"{k}={v}\r\n" for k, v in merged)
 
 
-def send_covers_to_hdd(cfg, log, on_progress=None):
+def send_covers_to_hdd(cfg, log, on_progress=None, session=None):
     """Put cover art, extra artwork, game settings and cheat files for the games on the
-    PS2 hard drive into its +OPL settings area. Returns the number of files written."""
-    session = HddSession(cfg)
+    PS2 hard drive into its +OPL settings area. Returns the number of files written.
+    session: an HddSession that is already open (it is left open); else one is opened."""
+    own = session is None
+    session = session or HddSession(cfg)
     scratch = tempfile.mkdtemp(prefix="ps2cfg_")
     try:
         games, _totals = session.listing()
@@ -1736,11 +1756,36 @@ def send_covers_to_hdd(cfg, log, on_progress=None):
         session.bridge.cache.clear()
         log(f"PS2 hard drive: {what} written and read back correctly ({total // 1024} KB changed). "
             f"Undo file: {undo}")
-        log(hdd_after(cfg) + " Covers show in HDD Games when "
-            "Settings > Display > Enable Cover Art is on.")
+        if own:
+            log(hdd_after(cfg) + " Covers show in HDD Games when "
+                "Settings > Display > Enable Cover Art is on.")
         return count
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+        if own:
+            session.close()
+
+
+def covers_on_ps2(cfg):
+    """Which games on the PS2 hard drive have a cover picture in +OPL/ART. Read-only.
+    Returns (games with a cover, games without)."""
+    session = HddSession(cfg, read_only=True)
+    try:
+        games, _totals = session.listing()
+        name = cfg.get("hdd_test_opl", ps2hdd.OPL_PARTITION)
+        there = set()
+        for p in ps2pfs.partitions(session.dev):
+            if p["name"] == name and p["kind"] == "files":
+                fs = ps2pfs.Pfs(session.dev, p["part"])
+                at = fs.find("ART")
+                if at is not None:
+                    there = {n.upper() for n, _where, _kind in fs.entries(at)}
+        have, without = [], []
+        for g in sorted(games, key=lambda g: g["title"].lower()):
+            found = any(f"{g['id']}_COV{ext}".upper() in there for ext in (".jpg", ".png"))
+            (have if found else without).append(g)
+        return have, without
+    finally:
         session.close()
 
 
@@ -1969,7 +2014,7 @@ LIGHT_ORDER = ("server", "ps2", "link", "hdd")
 # the jobs that use the PS2's hard drive while they run
 HDD_JOBS = {"Send to PS2 HDD", "Copy to this PC", "Undo last change", "Memory card backup",
             "Memory card restore", "Rename on PS2", "Delete from PS2", "Check game", "Check the PS2 drive", "PS2 drive explorer",
-            "Save file to PS2"}
+            "Save file to PS2", "Check covers", "Artwork and settings to PS2"}
 
 
 def status_lights(server_on, level, ps2_text, refused, ps2_on, nbd, drive, sending):
@@ -2250,6 +2295,7 @@ def gui():
     v_mode = tk.StringVar(value=cfg["mode"])
     v_verify = tk.BooleanVar(value=bool(cfg.get("verify", True)))
     v_skip = tk.BooleanVar(value=bool(cfg.get("skip_filler", True)))
+    v_autoart = tk.BooleanVar(value=bool(cfg.get("auto_art", True)))
     NET_CHOICE = "in the PS2 (over the network)"
     PC_CHOICE = "plugged into this PC (fast)..."
     cfg.pop("hdd_drive", None)                          # disk numbers change; always ask again
@@ -2296,6 +2342,7 @@ def gui():
         cfg["mode"] = v_mode.get()
         cfg["verify"] = bool(v_verify.get())
         cfg["skip_filler"] = bool(v_skip.get())
+        cfg["auto_art"] = bool(v_autoart.get())
         cfg["show_covers"] = bool(v_covers.get())
         try:
             port = int(v_port.get())
@@ -2577,7 +2624,7 @@ def gui():
             tree_q.see(str(i))
         if text.startswith(("Done", "COPY", "FAILED", "Cancelled", "Not ", "Already", "Skipped")):
             waiting = [s for s in send["state"].values()
-                       if s in ("Waiting", WAIT_PS2, "Sending", "Checking", "Copying")]
+                       if s in ("Waiting", WAIT_PS2, "Sending", "Checking", "Copying", ART_STATUS)]
             if not waiting and len(send["state"]) == len(send["games"]):
                 done = sum(1 for s in send["state"].values() if s.startswith("Done"))
                 v_queue.set(f"Finished: {done} game(s) done in "
@@ -3341,7 +3388,9 @@ def gui():
                 f"Copy {len(games)} game(s), {fmt_size(total)}, onto the PS2's internal hard drive?\n\n"
                 f"Estimated time: about {hdd_estimate(games, verify)}"
                 + (" including the check of each copy" if verify else "")
-                + how +
+                + how
+                + ("Each game's cover, settings and cheats follow it (about 2 minutes more per game).\n\n"
+                   if cfg.get("auto_art", True) else "") +
                 "The free space on the PS2 is checked first; nothing is sent if the\n"
                 "games do not all fit.\n\n"
                 "'Cancel' stops after the game being sent; a game cannot be\n"
@@ -3369,7 +3418,7 @@ def gui():
 
             def qstat(i, text):
                 told[i] = text
-                if not text.startswith(("Sending", "Checking")):
+                if text == ART_STATUS or not text.startswith(("Sending", "Checking")):
                     send["now"] = None                  # between games: nothing is part-written
                 events.put(("qstat", (i, text)))
 
@@ -3405,7 +3454,8 @@ def gui():
                         qstat(i, "Waiting")
                     events.put(("call", lambda: v_queue.set("Contacting the PS2...")))
                 try:
-                    send_to_hdd(cfg, games, stamp, prog, cancel, qstat, verify, stop_after)
+                    send_to_hdd(cfg, games, stamp, prog, cancel, qstat, verify, stop_after,
+                                art=bool(cfg.get("auto_art", True)))
                 except HDD_ERRORS:
                     # nothing may be left saying "Waiting" when the job has stopped
                     give_up("Not sent - PS2 not reachable" if not told or
@@ -3949,6 +3999,45 @@ def gui():
             return
         run_bg(lambda: send_covers_to_hdd(cfg, stamp, lambda pct: events.put(("progress", pct))),
                "Artwork and settings to PS2")
+
+    def on_art_check():
+        """Which games on the PS2 drive have no cover? Offer to download and send them."""
+        sync_cfg()
+        set_hdd_mode(cfg)
+
+        def job():
+            stamp("cover check: reading the PS2 drive (nothing is changed)...")
+            have, without = covers_on_ps2(cfg)
+            events.put(("call", lambda: art_result(have, without)))
+        run_bg(job, "Check covers")
+
+    def art_result(have, without):
+        total = len(have) + len(without)
+        if not without:
+            log(f"cover check: all {total} game(s) on the PS2 hard drive have a cover.")
+            messagebox.showinfo("Check covers", f"All {total} game(s) on the PS2 hard drive have a cover.")
+            return
+        log(f"cover check: {len(without)} of {total} game(s) on the PS2 hard drive have no cover: "
+            + ", ".join(g["title"] for g in without))
+        names = "\n".join("    " + g["title"] for g in without[:15]) \
+            + (f"\n    ... and {len(without) - 15} more" if len(without) > 15 else "")
+        if not messagebox.askyesno(
+                "Check covers",
+                f"{len(without)} of {total} game(s) on the PS2 hard drive have no cover:\n\n{names}\n\n"
+                "Download the missing covers and send them to the PS2 now?\n\n"
+                "This writes to the PS2's settings area (+OPL): it is read first (a minute or two), only "
+                "the new parts are written, and the old contents are kept in the 'undo' folder. Settings "
+                "and cheats that are missing are sent at the same time.\n\n"
+                "A game stays without a cover if no picture for it can be found online; the log will say."):
+            return
+
+        def start():
+            if busy["on"]:                              # the check itself is still winding up
+                root.after(300, start)
+                return
+            run_bg(lambda: send_covers_to_hdd(cfg, stamp, lambda pct: events.put(("progress", pct))),
+                   "Artwork and settings to PS2")
+        start()
 
     # ---- details panel for things that are not PS2 games ----
     def show_plain(head, lines, picture_path=None):
@@ -6745,6 +6834,7 @@ def gui():
     ttk.Checkbutton(hdd, text="Check each game after sending", variable=v_verify,
                     command=sync_cfg).pack(side="left", padx=4)
     ttk.Checkbutton(hdd, text="Skip blank filler", variable=v_skip, command=sync_cfg).pack(side="left", padx=4)
+    ttk.Checkbutton(hdd, text="Cover follows each game", variable=v_autoart, command=sync_cfg).pack(side="left", padx=4)
     ttk.Label(hdd, text="  The drive is:").pack(side="left")
     hdd_mode = ttk.Combobox(hdd, textvariable=v_hddmode, values=(NET_CHOICE, PC_CHOICE), width=36,
                             state="readonly")
@@ -6836,7 +6926,8 @@ def gui():
     ttk.Button(hdd_more, text="Game settings...", command=on_hdd_settings).pack(side="left")
     ttk.Button(hdd_more, text="Send artwork, settings and cheats to PS2 HDD...",
                command=on_hdd_covers).pack(side="left", padx=4)
-    ttk.Button(hdd_more, text="Undo last change...", command=on_hdd_undo).pack(side="left")
+    ttk.Button(hdd_more, text="Check covers...", command=on_art_check).pack(side="left")
+    ttk.Button(hdd_more, text="Undo last change...", command=on_hdd_undo).pack(side="left", padx=4)
     ttk.Button(hdd_more, text="Explore the PS2 drive...", command=on_explore).pack(side="left", padx=4)
     hdd_card = ttk.Frame(tab_hdd)
     hdd_card.pack(fill="x", padx=4, pady=(0, 4))
