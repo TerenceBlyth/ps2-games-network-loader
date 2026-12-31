@@ -87,7 +87,7 @@ OLD_FIREWALL_RULE = "PS2OPL-SMB-In"      # from the earlier Windows-share approa
 SECTOR = 2048
 CD_MAX_BYTES = 750 * 1024 * 1024      # anything bigger is DVD media
 NAME_MAX = 32                         # OPL title limit in <ID>.<Title>.iso
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 
 GAME_ID_RE = re.compile(r"[A-Z]{4}_\d{3}\.\d{2}")
 OLD_FORMAT_RE = re.compile(r"^([A-Z]{4}_\d{3}\.\d{2})\.(.+)\.(?:iso|zso)$", re.I)
@@ -2452,6 +2452,9 @@ def gui():
         show = bool(v_covers.get())
         tree.configure(style="Cover.Treeview" if show else "Treeview")
         tree.column("#0", width=44 if show else 0, minwidth=44 if show else 0, stretch=False)
+        tree_q.configure(style="Cover.Treeview" if show else "Treeview")
+        tree_q.column("#0", width=44 if show else 0, minwidth=44 if show else 0, stretch=False)
+        queue_pictures()
 
     def redraw():
         selected, top_of_view = tree.selection(), tree.yview()[0]
@@ -2611,8 +2614,29 @@ def gui():
         tree_q.delete(*tree_q.get_children())
         for i, g in enumerate(games):
             tree_q.insert("", "end", iid=str(i), values=(g["title"], fmt_size(g["size"]), "Waiting"))
+        queue_pictures()
         v_queue.set("Contacting the PS2...")
         tabs.select(tab_q)
+        if v_covers.get():                              # covers not on the PC yet: fetch them quietly
+            ids = [g["id"] for g in games if g.get("id")]
+            root_dir = cfg["library"]
+
+            def fetch():
+                for game_id in ids:
+                    try:
+                        if fetch_cover(root_dir, game_id) == "added":
+                            events.put(("call", queue_pictures))
+                    except (OSError, urllib.error.URLError):
+                        pass
+            threading.Thread(target=fetch, daemon=True).start()
+
+    def queue_pictures():
+        """Put each game's small cover in the send queue (when covers are shown)."""
+        show = bool(v_covers.get())
+        for i, g in enumerate(send["games"]):
+            if tree_q.exists(str(i)):
+                picture = thumb(g["id"]) if show and g.get("id") else None
+                tree_q.item(str(i), image=picture or "")
 
     WAIT_PS2 = "Waiting for the PS2"
     WAIT_PS2_SECS = 30 * 60
@@ -6996,7 +7020,7 @@ def gui():
     ttk.Label(q_top, text="(an icon by the clock brings it back)", style="Muted.TLabel").pack(side="left")
     ttk.Label(tab_q, textvariable=v_queue, wraplength=860, justify="left").pack(anchor="w", padx=6, pady=6)
     frame_q, tree_q = make_table(tab_q, (("title", "Title", 400, "w"), ("size", "Size", 90, "e"),
-                                         ("status", "Status", 220, "w")), "none")
+                                         ("status", "Status", 220, "w")), "none", pictures=True)
     frame_q.pack(fill="both", expand=True)
 
     bar = ttk.Progressbar(root, maximum=100)
