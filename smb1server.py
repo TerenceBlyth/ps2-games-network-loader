@@ -652,6 +652,7 @@ class Connection(socketserver.BaseRequestHandler):
             raise SMBError(FILE_IS_A_DIRECTORY)
         h["file"].seek(offset)
         content = h["file"].read(min(count, MAX_READ)) or b""
+        self.srv.note_read(len(content))
         if h["game"]:
             self.info["iso"] = h["path"]                # the game being read is the one being played
             self.info["read"] = self.info["last"]
@@ -954,8 +955,27 @@ class SMB1Server:
         self._tcp = None
         self._thread = None
         self.active = 0                                 # connections open right now
+        self.reads = []                                 # (time, bytes) of recent game reads, for a speed figure
         self.sessions = {}                              # live connections: peer, open game, last activity
         self.conns = {}                                 # live connections: their sockets (for stop)
+
+    def note_read(self, n):
+        now = time.time()
+        reads = self.reads
+        reads.append((now, n))
+        if len(reads) > 4000 or (reads and now - reads[0][0] > 120):
+            self.reads = [r for r in reads if now - r[0] <= 60]
+
+    def read_speed(self, window=30.0):
+        """(MB/s over the busiest second, MB read) in the last `window` seconds; (0, 0) if idle."""
+        now = time.time()
+        per_second = {}
+        for when, n in list(self.reads):
+            if now - when <= window:
+                per_second[int(when)] = per_second.get(int(when), 0) + n
+        if not per_second:
+            return 0.0, 0.0
+        return max(per_second.values()) / 2**20, sum(per_second.values()) / 2**20
 
     def emit(self, text):
         if self.on_event:

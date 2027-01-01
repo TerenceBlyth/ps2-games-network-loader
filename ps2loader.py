@@ -87,7 +87,7 @@ OLD_FIREWALL_RULE = "PS2OPL-SMB-In"      # from the earlier Windows-share approa
 SECTOR = 2048
 CD_MAX_BYTES = 750 * 1024 * 1024      # anything bigger is DVD media
 NAME_MAX = 32                         # OPL title limit in <ID>.<Title>.iso
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 
 GAME_ID_RE = re.compile(r"[A-Z]{4}_\d{3}\.\d{2}")
 OLD_FORMAT_RE = re.compile(r"^([A-Z]{4}_\d{3}\.\d{2})\.(.+)\.(?:iso|zso)$", re.I)
@@ -768,7 +768,7 @@ def make_server(cfg, on_event, verbose=False):
 # --------------------------------------------------------------------------
 # PS2 internal hard drive (via OPL's NBD server + hdl_dump)
 # --------------------------------------------------------------------------
-NET_SPEEDS = (0.8, 1.5)        # measured MB/s to and from a PS2 over NBD (write, read)
+NET_SPEEDS = (1.5, 1.4)        # measured MB/s to and from a PS2 over NBD (write in 512 KB pieces, read)
 DRIVE_SPEEDS = (15.0, 25.0)    # typical for the drive on a USB adapter
 HDD_MB_PER_SEC, HDD_READ_MB_PER_SEC = NET_SPEEDS
 SKIPS_PATH = os.path.join(APP_DIR, "hddskips.json")   # blank filler left out of games sent to the PS2
@@ -779,10 +779,44 @@ def drive_mode(cfg):
     return cfg.get("hdd_drive") is not None and not cfg.get("hdd_test_image")
 
 
+def learned_speeds(cfg):
+    """(write, read) MB/s over the network: what this PS2 really managed in past sends, else the defaults."""
+    try:
+        w, r = (float(x) for x in cfg.get("net_speeds") or ())
+        if 0.05 <= w <= 20 and 0.05 <= r <= 20:
+            return w, r
+    except (TypeError, ValueError):
+        pass
+    return NET_SPEEDS
+
+
 def set_hdd_mode(cfg):
     """Use the time estimates that fit how the PS2 drive is connected."""
     global HDD_MB_PER_SEC, HDD_READ_MB_PER_SEC
-    HDD_MB_PER_SEC, HDD_READ_MB_PER_SEC = DRIVE_SPEEDS if drive_mode(cfg) else NET_SPEEDS
+    HDD_MB_PER_SEC, HDD_READ_MB_PER_SEC = DRIVE_SPEEDS if drive_mode(cfg) else learned_speeds(cfg)
+
+
+def learn_speed(cfg, which, nbytes, secs, log=None):
+    """A game has just been sent ("write") or read back ("read") over the network: remember how
+    fast it really went, so the next estimate is closer. Recent sends count most."""
+    if drive_mode(cfg) or cfg.get("hdd_test_image") or nbytes < (50 << 20) or secs < 30:
+        return                                          # too small to be a fair measure
+    measured = min(max(nbytes / 2**20 / secs, 0.05), 20.0)
+    w, r = learned_speeds(cfg)
+    first = not cfg.get("net_speeds")
+    if which == "write":
+        w = measured if first else w * 0.6 + measured * 0.4
+    else:
+        r = r * 0.6 + measured * 0.4
+    cfg["net_speeds"] = [round(w, 3), round(r, 3)]
+    try:
+        save_config(cfg)
+    except OSError:
+        pass
+    set_hdd_mode(cfg)
+    if log:
+        log(f"    (that ran at {measured:.2f} MB/s; time estimates now use "
+            f"{w:.2f} MB/s for sending and {r:.2f} MB/s for checking)")
 
 
 def hdd_where(cfg):
@@ -1542,8 +1576,10 @@ def send_to_hdd(cfg, games, log, on_progress=None, cancel=None, on_status=None, 
                 break
             done += 1
             log(f"{label}: installed in {round((time.time() - start) / 60)} min")
+            learn_speed(cfg, "write", g["size"] - left_out, time.time() - start, log)
             if verify:
                 status(i, "Checking")
+                check_began = time.time()
                 try:
                     ok, msg = session.verify(g["title"], g["path"],
                                              lambda pct, left, speed, i=i: progress(i, "check", pct, speed),
@@ -1557,6 +1593,7 @@ def send_to_hdd(cfg, games, log, on_progress=None, cancel=None, on_status=None, 
                 elif ok:
                     result = "Done - checked OK"
                     log(f"{label}: check passed - {msg}")
+                    learn_speed(cfg, "read", g["size"], time.time() - check_began, log)
                 elif msg == "check cancelled":
                     result = "Done - not checked"
                     log(f"{label}: installed; the check was cancelled")
@@ -2553,11 +2590,53 @@ def gui():
         tree_q.column("#0", width=44 if show else 0, minwidth=44 if show else 0, stretch=False)
         queue_pictures()
 
+    def queue_word(path):
+        """'Queued', 'Sending' ... for a game in the send that is running or just ended, else None."""
+        games = send.get("list")
+        if not games or games is not send["games"]:
+            return None
+        for i, q in enumerate(games):
+            if q["path"] == path:
+                state = send["state"].get(i, "Waiting" if send["live"] else "")
+                if state in ("Waiting", WAIT_PS2):
+                    return "Queued"
+                if state == "Checking":
+                    return "Checking"
+                if state == ART_STATUS:
+                    return "Sending cover"
+                if state.startswith(("Sending", "Unpacking", "Looking", "Removing")):
+                    return "Sending"
+                if state.startswith("Done"):
+                    return "Yes"
+                if state.startswith("COPY"):
+                    return "INCOMPLETE"
+                return None
+        return None
+
+    def hdd_word(g):
+        """The 'On PS2 HDD' column for one game in the list."""
+        word = queue_word(g["path"])
+        if word:
+            return word
+        if g["id"] in broken["games"]:
+            return "INCOMPLETE"
+        return "not read" if hdd_ids is None else ("Yes" if g["id"] in hdd_ids else "-")
+
+    def mark_queue_words():
+        """Show the send queue's progress in the games list too."""
+        games = send.get("list")
+        if not games or games is not send["games"]:
+            return
+        for q in games:
+            if tree.exists(q["path"]):
+                tree.set(q["path"], "hdd", hdd_word(q))
+
     def redraw():
         selected, top_of_view = tree.selection(), tree.yview()[0]
         tree.delete(*tree.get_children())
         total = 0
         games = list_library(cfg["library"])
+        zso_mode1(games)
         check_of = {}
         words = v_filter.get().lower().split()
         favs = set(cfg.get("favourites", ()))
@@ -2579,9 +2658,7 @@ def gui():
             if favs_only and g["id"] not in favs:
                 continue
             shown += 1
-            on_hdd = "not read" if hdd_ids is None else ("Yes" if g["id"] in hdd_ids else "-")
-            if g["id"] in broken["games"]:
-                on_hdd = "INCOMPLETE"
+            on_hdd = hdd_word(g)
             picture = thumb(g["id"]) if show else None
             tags = (("noeng",) if english is False else ()) + \
                    (("badcopy",) if check and check["result"] == "differs" else ())
@@ -2684,7 +2761,17 @@ def gui():
     def run_bg(fn, what="job", quiet=False):
         if busy["on"]:
             if not quiet:
-                messagebox.showinfo("Busy", f"Wait for '{busy['what']}' to finish.")
+                if busy["what"] == "PS2 hard drive":    # the automatic read when the PS2 is first seen
+                    messagebox.showinfo(
+                        "One moment",
+                        "Please wait a few seconds: the program is connecting to the PS2 and reading "
+                        "what is on its hard drive.\n\nThen click again.")
+                else:
+                    messagebox.showinfo(
+                        "One moment",
+                        f"The program is still busy with '{busy['what']}'.\n\n"
+                        "Please wait for that to finish (the bar at the bottom shows how far it is), "
+                        "then click again.")
             return False
         if what != "PS2 drive explorer":
             drop_held()                                 # the PS2 takes one connection at a time
@@ -2712,6 +2799,7 @@ def gui():
         for i, g in enumerate(games):
             tree_q.insert("", "end", iid=str(i), values=(g["title"], fmt_size(g["size"]), "Waiting"))
         queue_pictures()
+        mark_queue_words()
         v_queue.set("Contacting the PS2...")
         tabs.select(tab_q)
         if v_covers.get():                              # covers not on the PC yet: fetch them quietly
@@ -2740,6 +2828,7 @@ def gui():
 
     def queue_status(i, text):
         send["state"][i] = text
+        mark_queue_words()
         if tree_q.exists(str(i)):
             tree_q.set(str(i), "status", text)
             tree_q.see(str(i))
@@ -3514,6 +3603,7 @@ def gui():
             send["state"][i] = "Waiting"
             tree_q.insert("", "end", iid=str(i), values=(g["title"], fmt_size(g["size"]), "Waiting"))
         queue_pictures()
+        mark_queue_words()
         tabs.select(tab_q)
         log(f"Added to the send queue: {', '.join(g['title'] for g in new)}")
 
@@ -3603,6 +3693,17 @@ def gui():
         start_send(games, verify)
 
     def start_send(games, verify):
+        if busy["on"] and busy["what"] == "PS2 hard drive":
+            # the automatic read of the PS2 drive is still running: wait for it, then carry on
+            if not send.get("queued_note"):
+                send["queued_note"] = True
+                log("One moment: connecting to the PS2 and reading its hard drive. The send starts by itself.")
+                v_queue.set("One moment: connecting to the PS2 and reading its hard drive. "
+                            "The send starts by itself in a few seconds...")
+                tabs.select(tab_q)
+            root.after(500, lambda: start_send(games, verify))
+            return True
+        send["queued_note"] = False
         stop_after.clear()
         games = list(games)
         more = {"lock": threading.Lock(), "open": True, "drop": set(), "started": set()}
@@ -3805,6 +3906,56 @@ def gui():
         root.withdraw()
         tray["obj"].balloon("PS2 Loader is still working",
                             "Click this icon to bring the window back.")
+
+    def on_net_test():
+        """Measure the link to the PS2 and say what to fix."""
+        sync_cfg()
+        ip = cfg["ps2_ip"]
+
+        def drive_read(nbytes):
+            if not hdlbridge.kept_open() or drive_mode(cfg) or cfg.get("hdd_test_image"):
+                return 0                                # not connected: do not use up a PS2 connection
+            dev = hdlbridge.connect(ip)
+            try:
+                for at in range(0, nbytes, hdlbridge.BLOCK):
+                    dev.read((64 << 20) + at, hdlbridge.BLOCK)
+                return nbytes
+            finally:
+                dev.close()
+
+        def job():
+            srv = server["obj"]
+            advice = ps2tools.network_test(ip, stamp, srv.read_speed if srv else None, drive_read)
+            if advice:
+                stamp("Network test - what to do:\n" + "\n".join("  - " + a for a in advice))
+            else:
+                stamp("Network test: nothing wrong found with the link to the PS2.")
+            text = ("\n\n".join(advice) if advice else
+                    "Nothing wrong was found with the link between this PC and the PS2.\n\n"
+                    "If a game still stutters, try Mode 1 (Accurate reads) in its Game settings, or "
+                    "'Problems with this game' on the Game tools menu.")
+            events.put(("call", lambda: messagebox.showinfo("Network speed test", text + "\n\nThe figures are in the log.")))
+        run_bg(job, "Network speed test")
+
+    def zso_mode1(games):
+        """Compressed games need OPL's Mode 1 to run: turn it on once for each (it can be turned off again)."""
+        done = set(cfg.get("zso_mode1", ()))
+        new = [g for g in games if g.get("zso") and GAME_ID_RE.fullmatch(g["id"]) and g["id"] not in done]
+        if not new:
+            return
+        for g in new:
+            try:
+                now = ps2extras.game_settings(cfg["library"], g["id"])
+                if 1 not in now["modes"]:
+                    ps2extras.save_game_settings(cfg["library"], g["id"], now["modes"] | {1}, now["aspect"])
+                    log(f"{g['title']}: it is compressed (.zso), so Mode 1 (Accurate reads) was turned on in its "
+                        "Game settings - compressed games usually need it. You can turn it off there.")
+            except OSError as e:
+                log(f"{g['title']}: could not turn on Mode 1 for this compressed game ({e})")
+                continue
+            done.add(g["id"])
+        cfg["zso_mode1"] = sorted(done)
+        save_config(cfg)
 
     # ---- "What's wrong?" ----
     def on_whats_wrong(focus=None):
@@ -7034,6 +7185,8 @@ def gui():
     tools_menu.add_command(label="Update OPL (the PS2 program)...", command=on_opl_update)
     tools_menu.add_command(label="Back up everything to another drive...", command=on_backup)
     tools_menu.add_command(label="Save a printable game list...", command=on_game_list)
+    tools_menu.add_command(label="Network speed test (stutter, skipping videos, slow sends)...",
+                           command=on_net_test)
     tools["menu"] = tools_menu
     tools.pack(side="left", padx=4)
     ttk.Button(btns, text="Cancel", command=cancel.set).pack(side="left")
@@ -7268,6 +7421,85 @@ def gui():
                                          ("status", "Status", 220, "w")), "extended", pictures=True)
     frame_q.pack(fill="both", expand=True)
 
+    # ---- right-click menu on the send queue ----
+    def queue_rows():
+        return [send["games"][int(r)] for r in tree_q.selection() if int(r) < len(send["games"])]
+
+    def queue_remove_waiting():
+        rows = [r for r in tree_q.get_children()
+                if send["state"].get(int(r), "Waiting") in ("Waiting", WAIT_PS2)]
+        if not rows:
+            messagebox.showinfo("Remove from the send queue", "No games are waiting in the queue.")
+            return
+        if messagebox.askyesno("Remove from the send queue",
+                               f"Remove all {len(rows)} game(s) that are still waiting?\n\n"
+                               "The game being sent now carries on."):
+            tree_q.selection_set(rows)
+            on_queue_remove()
+
+    def queue_find():
+        """Show the picked game in the games list on the first tab."""
+        paths = [g["path"] for g in queue_rows() if g.get("path") and tree.exists(g["path"])]
+        if not paths:
+            messagebox.showinfo("Send queue", "That game is not showing in the games list "
+                                              "(clear the search box on the first tab and try again).")
+            return
+        tabs.select(tab_pc)
+        tree.selection_set(paths)
+        tree.see(paths[0])
+
+    def queue_folder():
+        games = [g for g in queue_rows() if g.get("path")]
+        if games:
+            try:
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(games[0]["path"])])
+            except OSError as e:
+                log(f"could not open the folder: {e}")
+
+    def queue_copy():
+        games = queue_rows()
+        if games:
+            root.clipboard_clear()
+            root.clipboard_append("\n".join(g["title"] for g in games))
+
+    def queue_cancel():
+        if busy["on"] and messagebox.askyesno(
+                "Cancel", f"Stop '{busy['what']}'?\n\nA game that is being sent is finished first, so that "
+                          "no broken copy is left on the PS2. Games still waiting are not sent."):
+            cancel.set()
+
+    q_menu = tk.Menu(tree_q, tearoff=False)
+    q_menu.add_command(label="Remove from queue", command=on_queue_remove)
+    q_menu.add_command(label="Remove all that are waiting...", command=queue_remove_waiting)
+    q_menu.add_separator()
+    q_menu.add_command(label="Show in the games list", command=queue_find)
+    q_menu.add_command(label="Show the file in its folder", command=queue_folder)
+    q_menu.add_command(label="Copy name", command=queue_copy)
+    q_menu.add_separator()
+    q_menu.add_command(label="Cancel the whole send...", command=queue_cancel)
+
+    def on_q_menu(event):
+        row = tree_q.identify_row(event.y)
+        if not row:
+            return
+        if row not in tree_q.selection():
+            tree_q.selection_set(row)
+        picked = [int(r) for r in tree_q.selection()]
+        sending = bool(busy["on"] and busy["what"] == "Send to PS2 HDD" and send["live"])
+        waiting = sending and any(send["state"].get(i, "Waiting") in ("Waiting", WAIT_PS2) for i in picked)
+        any_waiting = sending and any(send["state"].get(int(r), "Waiting") in ("Waiting", WAIT_PS2)
+                                          for r in tree_q.get_children())
+        has_file = any(g.get("path") for g in queue_rows())
+        for label, on in (("Remove from queue", waiting), ("Remove all that are waiting...", any_waiting),
+                          ("Show in the games list", has_file), ("Show the file in its folder", has_file),
+                          ("Cancel the whole send...", bool(busy["on"]))):
+            q_menu.entryconfigure(label, state="normal" if on else "disabled")
+        try:
+            q_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            q_menu.grab_release()
+    tree_q.bind("<Button-3>", on_q_menu)
+
     bar = ttk.Progressbar(root, maximum=100)
     bar.pack(fill="x", **pad)
 
@@ -7359,6 +7591,25 @@ def gui():
                 f"'{busy['what']}' is still running. Closing now can leave "
                 "a half-written game on the PS2's hard drive.\n\nClose anyway?"):
             return
+        if hdlbridge.kept_open() and not busy["on"]:
+            # closing gives up the connection, and the PS2's server only has five per start
+            used = hdlbridge.slots_used()
+            choice = messagebox.askyesnocancel(
+                "Keep the PS2 connection?",
+                f"The program has a connection open to the PS2's hard drive ({used} of {hdlbridge.SLOTS} used "
+                "since the PS2's NBD server was started). Closing gives it up, and the next time you open "
+                "the program it needs a new one"
+                + (" - and there are none left, so you would have to stop and start the NBD server on the "
+                   "PS2 first" if used >= hdlbridge.SLOTS else "") + ".\n\n"
+                "Keep the program running, hidden by the clock, so the connection is kept?\n\n"
+                "Yes = hide it (click the icon by the clock to bring it back)\n"
+                "No = close the program\n"
+                "Cancel = stay here")
+            if choice is None:
+                return
+            if choice:
+                on_hide()
+                return
         srv = server["obj"]
         if srv and srv.active and not messagebox.askyesno(
                 "PS2 is connected",

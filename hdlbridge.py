@@ -23,7 +23,11 @@ import time
 import weakref
 
 SECTOR = 512
-BLOCK = 64 * 1024                 # read cache block / write flush size
+BLOCK = 64 * 1024                 # read cache block
+# Writes are gathered into pieces this big before they go to the PS2. Measured on a real PS2
+# (OPL 1.2.0 Beta, same bytes written back, 8 MB x 3): 64 KB pieces 0.82 MB/s, 256 KB 1.45,
+# 512 KB 1.56, 1 MB 1.61. Reads gain nothing from bigger pieces.
+WRITE_BLOCK = 512 * 1024
 CMD_STAT, CMD_READ, CMD_WRITE, CMD_SYNC, CMD_SHUTDOWN = 1, 2, 3, 4, 5
 MAGIC = b"AoE"
 NBD_REQ, NBD_REPLY = 0x25609513, 0x67446698
@@ -58,6 +62,8 @@ _open = weakref.WeakSet()               # every NBDBackend that is connected rig
 
 
 # ---- how many of the PS2 server's connections have been used since it was started ----
+WRITE_HELP = ("On the PS2: stop the NBD server, then in OPL go to Settings, turn on "
+              "'Enable Write Operations', choose Save Changes, and start the NBD server again.")
 SLOTS = 5                               # OPL's NBD server stops accepting after this many (measured)
 _slots = {"used": 0, "path": None}
 
@@ -215,6 +221,8 @@ class NBDBackend:
         if magic != NBD_REPLY or handle != self.handle:
             raise BackendError("NBD reply out of step")
         if error:
+            if kind == NBD_WRITE and error in (1, 30):  # "not permitted" / "read-only"
+                raise BackendError("the PS2 refused to write: its NBD server is read-only. " + WRITE_HELP)
             raise BackendError(f"PS2 reported error {error} for {'write' if kind == NBD_WRITE else 'request'}")
 
     def read(self, offset, length):
@@ -291,6 +299,8 @@ class _Lease:
     def __init__(self, dev):
         self._dev, self._done = dev, False
         self.size, self.flags = dev.size, dev.flags
+        # dev.flags & 2 (NBD_FLAG_READ_ONLY) is NOT trusted: OPL's server sets it even when it
+        # accepts writes (seen on a real PS2). A refused write is reported when it happens.
 
     def _use(self):
         if self._done:
@@ -332,6 +342,12 @@ def connect(host, port=10809, export="hdd0"):
             _kept["made"] += 1
             _slots_set(_slots["used"] + 1)
         return _Lease(dev)
+
+
+def kept_open():
+    """Is the program's one connection to the PS2 open right now?"""
+    dev = _kept["dev"]
+    return dev is not None and not dev.closed
 
 
 def connections_made():
@@ -479,7 +495,7 @@ class Bridge:
         else:
             self._flush_writes()
             self.wstart, self.wbuf = sector, bytearray(data)
-        if len(self.wbuf) >= BLOCK:
+        if len(self.wbuf) >= WRITE_BLOCK:
             self._flush_writes()
 
     # ---- UDP protocol ----

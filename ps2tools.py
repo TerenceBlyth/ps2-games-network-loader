@@ -12,6 +12,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import time
 
 NO_WINDOW = 0x08000000
 NBD_PORT = 10809
@@ -35,6 +36,99 @@ def ping(host, timeout_ms=1000):
         return done.returncode == 0 and b"TTL=" in done.stdout.upper()
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def ping_many(host, count=20):
+    """(replies, average ms, worst ms) for `count` pings. Works whatever language Windows is in."""
+    import re
+    try:
+        done = subprocess.run(["ping", "-n", str(count), "-w", "1000", host], capture_output=True,
+                              creationflags=NO_WINDOW, timeout=count * 2 + 10)
+    except (OSError, subprocess.SubprocessError):
+        return 0, 0.0, 0.0
+    times = [float(ms) for line in done.stdout.decode("ascii", "replace").splitlines() if "TTL=" in line.upper()
+             for ms in re.findall(r"[=<]\s*(\d+)\s*ms", line)[:1]]
+    if not times:
+        return 0, 0.0, 0.0
+    return len(times), sum(times) / len(times), max(times)
+
+
+def adapter_for(host):
+    """The network adapter Windows uses to reach `host`: {'name', 'what', 'mbps', 'wifi'} or None."""
+    import json
+    script = ("$r = Find-NetRoute -RemoteIPAddress '%s' | Select-Object -First 1; "
+              "$a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex; "
+              "@{name=$a.Name; what=$a.InterfaceDescription; bps=[string]$a.Speed; "
+              "media=[string]$a.PhysicalMediaType} | ConvertTo-Json -Compress") % host.replace("'", "")
+    try:
+        done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                              capture_output=True, creationflags=NO_WINDOW, timeout=30)
+        info = json.loads(done.stdout.decode("utf-8", "replace").strip())
+        media = str(info.get("media", ""))
+        return {"name": str(info.get("name", "?")), "what": str(info.get("what", "")),
+                "mbps": int(info.get("bps") or 0) // 1000000,
+                "wifi": "802.11" in media or "wireless" in media.lower() or "wi-fi" in str(info.get("name", "")).lower()}
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def network_test(ps2_ip, log, game_speed=None, drive_read=None):
+    """Measure the link to the PS2 and say in plain words what to fix. Returns the advice lines.
+    game_speed(): (peak MB/s, MB) the PS2 has read from the game server in the last 30 s.
+    drive_read(nbytes): read that much from the PS2's hard drive; None when not connected."""
+    advice = []
+    log("Network test: which connection does this PC use to reach the PS2?")
+    a = adapter_for(ps2_ip)
+    if a is None:
+        log("    could not find out (Windows did not say).")
+    else:
+        log(f"    {a['name']} ({a['what']}), {'Wi-Fi' if a['wifi'] else 'cable'}, "
+            f"link speed {a['mbps']} Mbit/s")
+        if a["wifi"]:
+            advice.append("This PC reaches the PS2 over Wi-Fi. Wi-Fi is the usual cause of stutter and "
+                          "skipping videos: connect the PC to the router or switch with a cable.")
+        elif 0 < a["mbps"] < 100:
+            advice.append(f"This PC's network cable is linked at only {a['mbps']} Mbit/s. That points to a "
+                          "damaged cable or a bad socket: try another cable.")
+    log("Network test: 20 pings to the PS2 (20 seconds)...")
+    got, avg, worst = ping_many(ps2_ip, 20)
+    if not got:
+        log("    no reply at all.")
+        advice.append("The PS2 did not answer. Is it on, in OPL, and is the address right? "
+                      "(Click 'Find' next to the PS2 address.)")
+        return advice
+    log(f"    {got} of 20 answered; average {avg:.0f} ms, slowest {worst:.0f} ms")
+    if got < 20:
+        advice.append(f"{20 - got} of 20 test messages to the PS2 were lost. On a home network none should "
+                      "be: check the cable to the PS2, and avoid Wi-Fi and powerline adapters in between.")
+    elif worst >= 50 or avg >= 10:                    # a PS2 itself answers in 1 to 10 ms
+        advice.append(f"Replies from the PS2 are slow (average {avg:.0f} ms, slowest {worst:.0f} ms; a cabled "
+                      "PS2 normally answers in under 10 ms). Something in between is slow or busy: Wi-Fi, a "
+                      "powerline adapter, or heavy traffic on the network.")
+    if game_speed:
+        peak, total = game_speed()
+        if total >= 1:
+            log(f"Network test: the PS2 is reading a game right now - up to {peak:.1f} MB/s in the last 30 seconds")
+            if peak < 1.0:
+                advice.append(f"The PS2 is only getting up to {peak:.1f} MB/s from the game server. A PS2 disc "
+                              "drive gives about 1.4 MB/s or more, so videos and loading may stutter. In the "
+                              "game's settings try Mode 1 (Accurate reads), and see the advice above.")
+        else:
+            log("Network test: no game is being read right now, so the game speed was not measured. "
+                "(Start a game on the PS2 and run this again during a loading screen or video.)")
+    if drive_read:
+        try:
+            began = time.time()
+            n = drive_read(2 << 20)
+            if n:
+                rate = n / 2**20 / max(time.time() - began, 0.001)
+                log(f"Network test: reading the PS2's hard drive: {rate:.1f} MB/s")
+                if rate < 0.8:
+                    advice.append(f"Reading the PS2's hard drive runs at {rate:.1f} MB/s, which is slow (about "
+                                  "1.2 MB/s or more is usual). Sends and checks will take longer.")
+        except Exception as e:                          # a measurement only: never fail the test over it
+            log(f"Network test: the PS2 hard drive speed could not be measured ({e})")
+    return advice
 
 
 def smb1_answers(host, port=445, timeout=3.0):
