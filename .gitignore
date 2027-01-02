@@ -1,5 +1,6 @@
 # --- private: your own settings, password, paths and history. Never upload. ---
 ps2loader.json
+ps2loader.json.tmp
 playhistory.json
 gamenotes.json
 copychecks.json

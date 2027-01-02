@@ -87,7 +87,7 @@ OLD_FIREWALL_RULE = "PS2OPL-SMB-In"      # from the earlier Windows-share approa
 SECTOR = 2048
 CD_MAX_BYTES = 750 * 1024 * 1024      # anything bigger is DVD media
 NAME_MAX = 32                         # OPL title limit in <ID>.<Title>.iso
-VERSION = "1.0.6"
+VERSION = "1.0.7"
 
 GAME_ID_RE = re.compile(r"[A-Z]{4}_\d{3}\.\d{2}")
 OLD_FORMAT_RE = re.compile(r"^([A-Z]{4}_\d{3}\.\d{2})\.(.+)\.(?:iso|zso)$", re.I)
@@ -123,9 +123,25 @@ def load_config():
     return cfg
 
 
+_config_lock = threading.Lock()
+
+
 def save_config(cfg):
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
+    """Write the settings file. Safe to call from any thread: one writer at a time, and the
+    file is replaced in one step, so it is never left half-written."""
+    with _config_lock:
+        for attempt in range(5):
+            try:
+                text = json.dumps(dict(cfg), indent=2)
+                break
+            except RuntimeError:                        # another thread changed a setting just then
+                if attempt == 4:
+                    raise
+                time.sleep(0.02)
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, CONFIG_PATH)
 
 
 # --------------------------------------------------------------------------
@@ -811,7 +827,7 @@ def learn_speed(cfg, which, nbytes, secs, log=None):
     cfg["net_speeds"] = [round(w, 3), round(r, 3)]
     try:
         save_config(cfg)
-    except OSError:
+    except (OSError, RuntimeError):                     # the figure is still used for this run
         pass
     set_hdd_mode(cfg)
     if log:
@@ -1356,6 +1372,16 @@ def clear_unpacked(cfg):
 
 
 REMOVED = "Removed from queue"
+class EitherEvent:
+    """Looks like one Event; is set when any of the given ones is (None entries are ignored)."""
+
+    def __init__(self, *events):
+        self.events = [e for e in events if e is not None]
+
+    def is_set(self):
+        return any(e.is_set() for e in self.events)
+
+
 ART_STATUS = "Sending cover"             # queue status while a game's artwork follows it
 
 
@@ -1366,6 +1392,8 @@ def send_to_hdd(cfg, games, log, on_progress=None, cancel=None, on_status=None, 
     more: {"lock": Lock, "open": bool} when games may be appended to 'games' while this runs.
           Append only with the lock held and while "open" is true; such games are then
           always dealt with (sent, or given a status saying why not).
+          more["skip_check"]: an Event; set it to stop the check that is running (the game is
+          already sent) and carry on. more["no_check"]: true = do not check the games still to come.
           more["drop"]: indexes taken out of the queue again (add with the lock held, and only
           indexes that are not in more["started"]); those games are not sent.
 
@@ -1577,19 +1605,36 @@ def send_to_hdd(cfg, games, log, on_progress=None, cancel=None, on_status=None, 
             done += 1
             log(f"{label}: installed in {round((time.time() - start) / 60)} min")
             learn_speed(cfg, "write", g["size"] - left_out, time.time() - start, log)
-            if verify:
+            skip_check = more.get("skip_check")
+            if verify and more.get("no_check"):
+                result = "Done - not checked"
+                log(f"{label}: installed; not checked, as you asked. Use 'Check against PC copy' on the "
+                    "PS2 hard drive tab if you want to check it later.")
+            elif verify:
                 status(i, "Checking")
                 check_began = time.time()
+                if skip_check is not None:
+                    skip_check.clear()
                 try:
                     ok, msg = session.verify(g["title"], g["path"],
                                              lambda pct, left, speed, i=i: progress(i, "check", pct, speed),
-                                             cancel, skips if left_out else ())
+                                             EitherEvent(cancel, skip_check), skips if left_out else ())
                 except (IsoError, OSError) as e:        # the check itself could not be done
                     ok, msg = None, str(e)
+                skipped = (skip_check is not None and skip_check.is_set()
+                           and not (cancel is not None and cancel.is_set()))
+                if skip_check is not None:
+                    skip_check.clear()
+                if skipped and not ok:
+                    ok, msg = True, None                # the game is on the PS2; only the compare was left out
                 if ok is None:
                     result = "Done - could not check"
                     log(f"{label}: installed, but the check could not be run ({msg}). "
                         "Use 'Check against PC copy' on the PS2 hard drive tab later.")
+                elif ok and msg is None:
+                    result = "Done - check skipped"
+                    log(f"{label}: installed; you skipped the check. Use 'Check against PC copy' on the "
+                        "PS2 hard drive tab if you want to check it later.")
                 elif ok:
                     result = "Done - checked OK"
                     log(f"{label}: check passed - {msg}")
@@ -2775,7 +2820,7 @@ def gui():
             return False
         if what != "PS2 drive explorer":
             drop_held()                                 # the PS2 takes one connection at a time
-        busy["on"], busy["what"] = True, what
+        busy["on"], busy["what"], busy["since"] = True, what, time.time()
         cancel.clear()
 
         def work():
@@ -2841,7 +2886,7 @@ def gui():
                             f"{fmt_duration(time.time() - send['start'])}.")
 
     def queue_progress(i, phase, pct, speed):
-        bar["value"] = pct
+        bar_set(pct)
         games = send["games"]
         g = games[i]
         doing = {"send": "Sending", "check": "Checking", "copy": "Copying"}[phase]
@@ -2865,6 +2910,49 @@ def gui():
         v_queue.set(text)
         v_status.set(f"PS2 hard drive: game {position} of {len(send['state'])}  -  " + text)
 
+    # A job that cannot say how far it is (deleting, renaming, reading the drive...) shows a
+    # moving bar and a counting line instead, so it never looks as if nothing is happening.
+    working = {"on": False, "pct": 0, "said": None}
+
+    def bar_set(pct):
+        working["pct"] = pct
+        if pct and working["on"]:
+            working_off()
+        if not working["on"]:
+            bar["value"] = pct
+
+    def working_off():
+        if working["on"]:
+            working["on"] = False
+            bar.stop()
+            bar.configure(mode="determinate")
+            bar["value"] = working["pct"]
+        if working["said"] is not None:
+            if v_status.get() == working["said"]:       # put back what the line said before
+                v_status.set(working["before"])
+            working["said"] = None
+
+    def working_show():
+        """Called ten times a second while the window is up."""
+        if not busy["on"] or working["pct"]:
+            return
+        secs = time.time() - busy.get("since", time.time())
+        if secs < 0.7:                                  # quick jobs: no flicker
+            return
+        if not working["on"]:
+            working["on"] = True
+            bar.configure(mode="indeterminate")
+            bar.start(15)
+        if busy["what"] == "Send to PS2 HDD":           # its own line already says what it is doing
+            return
+        text = f"Working: {busy['what']}{'.' * (int(secs * 2) % 4)}   ({int(secs)} s)"
+        if working["said"] is None:
+            working["before"] = v_status.get()
+        elif v_status.get() != working["said"]:         # something else wrote the line: keep that for later
+            working["before"] = v_status.get()
+        working["said"] = text
+        v_status.set(text)
+
     def pump():
         try:
             try:
@@ -2873,7 +2961,7 @@ def gui():
                     if kind == "log":
                         log(val)
                     elif kind == "progress":
-                        bar["value"] = val
+                        bar_set(val)
                     elif kind == "hdd":
                         show_hdd(*val)
                         redraw()
@@ -2903,12 +2991,14 @@ def gui():
                             show_details(detail["id"], detail["title"])
                     elif kind == "done":
                         busy["on"] = False
-                        bar["value"] = 0
+                        bar_set(0)
+                        working_off()
                         refresh()
                         if closing["after"]:
                             root.after(1500, force_close)
             except queue.Empty:
                 pass
+            working_show()
         finally:
             root.after(100, pump)                       # keep going whatever happened above
 
@@ -3695,18 +3785,25 @@ def gui():
     def start_send(games, verify):
         if busy["on"] and busy["what"] == "PS2 hard drive":
             # the automatic read of the PS2 drive is still running: wait for it, then carry on
-            if not send.get("queued_note"):
-                send["queued_note"] = True
+            waiting = send.get("start_soon")
+            if waiting is not None and waiting is not games:
+                # Send was clicked again before the first one could start: one send, all the games
+                there = {g["path"] for g in waiting}
+                waiting.extend(g for g in games if g["path"] not in there)
+                return True
+            if waiting is None:
+                games = send["start_soon"] = list(games)
                 log("One moment: connecting to the PS2 and reading its hard drive. The send starts by itself.")
                 v_queue.set("One moment: connecting to the PS2 and reading its hard drive. "
                             "The send starts by itself in a few seconds...")
                 tabs.select(tab_q)
             root.after(500, lambda: start_send(games, verify))
             return True
-        send["queued_note"] = False
+        send["start_soon"] = None
         stop_after.clear()
         games = list(games)
-        more = {"lock": threading.Lock(), "open": True, "drop": set(), "started": set()}
+        more = {"lock": threading.Lock(), "open": True, "drop": set(), "started": set(),
+                "skip_check": threading.Event(), "no_check": False}
         send.update(list=games, more=more)
 
         def job():
@@ -7365,6 +7462,63 @@ def gui():
     frame_hdd.pack(fill="both", expand=True)
     tree_hdd.bind("<<TreeviewSelect>>", on_pick_hdd)
 
+    # ---- right-click menu on the PS2 hard drive list ----
+    def hdd_picked():
+        return [tree_hdd.item(r, "values") for r in tree_hdd.selection()]
+
+    def hdd_find_pc():
+        """Show the picked game(s) in the games list on the first tab."""
+        ids = {v[1] for v in hdd_picked()}
+        paths = [g["path"] for g in list_library(cfg["library"]) if g["id"] in ids and tree.exists(g["path"])]
+        if not paths:
+            messagebox.showinfo("PS2 hard drive", "That game is not in the games list on this PC "
+                                                  "(or the search box on the first tab is hiding it).")
+            return
+        tabs.select(tab_pc)
+        tree.selection_set(paths)
+        tree.see(paths[0])
+
+    def hdd_copy_words(col):
+        rows = hdd_picked()
+        if rows:
+            root.clipboard_clear()
+            root.clipboard_append("\n".join(str(v[col]) for v in rows))
+
+    hdd_menu = tk.Menu(tree_hdd, tearoff=False)
+    hdd_menu.add_command(label="Rename...", command=on_hdd_rename)
+    hdd_menu.add_command(label="Delete from the PS2...", command=on_hdd_delete)
+    hdd_menu.add_separator()
+    hdd_menu.add_command(label="Check against PC copy", command=on_hdd_check)
+    hdd_menu.add_command(label="Copy to this PC...", command=on_hdd_copy)
+    hdd_menu.add_command(label="Game settings...", command=on_hdd_settings)
+    hdd_menu.add_separator()
+    hdd_menu.add_command(label="Send artwork, settings and cheats to PS2 HDD...", command=on_hdd_covers)
+    hdd_menu.add_command(label="Check covers...", command=on_art_check)
+    hdd_menu.add_command(label="Explore the PS2 drive...", command=on_explore)
+    hdd_menu.add_separator()
+    hdd_menu.add_command(label="Show in the games list on this PC", command=hdd_find_pc)
+    hdd_menu.add_command(label="Copy name", command=lambda: hdd_copy_words(0))
+    hdd_menu.add_command(label="Copy game ID", command=lambda: hdd_copy_words(1))
+    hdd_menu.add_separator()
+    hdd_menu.add_command(label="Read PS2 hard drive again", command=on_list_hdd)
+    HDD_ONE_ONLY = ("Rename...", "Delete from the PS2...", "Check against PC copy", "Game settings...")
+
+    def on_hdd_menu(event):
+        row = tree_hdd.identify_row(event.y)
+        if row and row not in tree_hdd.selection():
+            tree_hdd.selection_set(row)
+            tree_hdd.focus(row)
+        picked = len(tree_hdd.selection())
+        for label in HDD_ONE_ONLY:                      # these work on one game at a time
+            hdd_menu.entryconfigure(label, state="normal" if picked == 1 else "disabled")
+        for label in ("Copy to this PC...", "Show in the games list on this PC", "Copy name", "Copy game ID"):
+            hdd_menu.entryconfigure(label, state="normal" if picked else "disabled")
+        try:
+            hdd_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            hdd_menu.grab_release()
+    tree_hdd.bind("<Button-3>", on_hdd_menu)
+
     tab_ps1 = ttk.Frame(tabs)
     tabs.add(tab_ps1, text="  PS1 games  ")
     ps1_top = ttk.Frame(tab_ps1)
@@ -7468,7 +7622,40 @@ def gui():
                           "no broken copy is left on the PS2. Games still waiting are not sent."):
             cancel.set()
 
+    def queue_skip_check():
+        more = send.get("more")
+        if not (more and send["live"] and any(v == "Checking" for v in send["state"].values())):
+            messagebox.showinfo("Skip the check", "No game is being checked right now.")
+            return
+        if messagebox.askyesno(
+                "Skip the check",
+                "Stop checking this game and carry on with the queue?\n\n"
+                "The game is already completely sent to the PS2. Skipping only means it is not compared "
+                "with the copy on this PC. You can check it later with 'Check against PC copy' on the "
+                "PS2 hard drive tab."):
+            more["skip_check"].set()
+            log("Skipping the check of the game being checked, as you asked.")
+
+    def queue_no_checks():
+        more = send.get("more")
+        if not (more and send["live"]):
+            return
+        if more["no_check"]:
+            more["no_check"] = False
+            log("The games still to come in this queue will be checked again.")
+        elif messagebox.askyesno(
+                "Do not check the rest",
+                "Send the rest of this queue without checking each game afterwards?\n\n"
+                "It roughly halves the time per game. A check that is running now carries on (use "
+                "'Skip the check of this game' to stop that one). You can check any game later with "
+                "'Check against PC copy' on the PS2 hard drive tab."):
+            more["no_check"] = True
+            log("The games still to come in this queue will not be checked.")
+
     q_menu = tk.Menu(tree_q, tearoff=False)
+    q_menu.add_command(label="Skip the check of this game", command=queue_skip_check)
+    q_menu.add_command(label="Do not check the rest of the queue...", command=queue_no_checks)
+    q_menu.add_separator()
     q_menu.add_command(label="Remove from queue", command=on_queue_remove)
     q_menu.add_command(label="Remove all that are waiting...", command=queue_remove_waiting)
     q_menu.add_separator()
@@ -7490,6 +7677,12 @@ def gui():
         any_waiting = sending and any(send["state"].get(int(r), "Waiting") in ("Waiting", WAIT_PS2)
                                           for r in tree_q.get_children())
         has_file = any(g.get("path") for g in queue_rows())
+        more = send.get("more") or {}
+        checking = sending and any(v == "Checking" for v in send["state"].values())
+        q_menu.entryconfigure(1, label="Check the rest of the queue again" if more.get("no_check")
+                              else "Do not check the rest of the queue...",
+                              state="normal" if sending and send["verify"] else "disabled")
+        q_menu.entryconfigure("Skip the check of this game", state="normal" if checking else "disabled")
         for label, on in (("Remove from queue", waiting), ("Remove all that are waiting...", any_waiting),
                           ("Show in the games list", has_file), ("Show the file in its folder", has_file),
                           ("Cancel the whole send...", bool(busy["on"]))):

@@ -506,6 +506,10 @@ class Bridge:
                     pkt, addr = self.sock.recvfrom(2048)
                 except socket.timeout:
                     continue
+                except ConnectionResetError:
+                    # Windows reports here that our last reply found nobody listening: the tool
+                    # was stopped part-way (a cancelled or skipped check). The next one is fine.
+                    continue
                 except OSError:
                     break
                 if len(pkt) < 14 or pkt[:3] != MAGIC:
@@ -540,6 +544,8 @@ class Bridge:
                     reply = head(1)
                 try:
                     self.sock.sendto(reply, addr)
+                except ConnectionResetError:
+                    continue                            # the tool that asked has gone
                 except OSError:
                     break
             try:
